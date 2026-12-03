@@ -1,0 +1,59 @@
+{
+  "name": "@pingsync/desktop",
+  "version": "1.0.0",
+  "description": "PingSync Desktop Overlay & Web App",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev:web": "vite --config vite.web.config.ts --port 5173",
+    "build:web": "vite build --config vite.web.config.ts",
+    "dev:electron": "tsc -p tsconfig.electron.json && concurrently -k \"vite --port 5174\" \"wait-on http://localhost:5174 && electron . --dev\"",
+    "build:electron": "vite build && tsc -p tsconfig.electron.json",
+    "package:win": "electron-builder --win portable",
+    "package:win:installer": "electron-builder --win nsis"
+  },
+  "dependencies": {
+    "@pingsync/server": "*",
+    "@pingsync/shared": "*",
+    "lucide-react": "^0.468.0",
+    "peerjs": "^1.5.4",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.5",
+    "wait-on": "^8.0.1"
+  },
+  "build": {
+    "appId": "com.pingsync.app",
+    "productName": "PingSync",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "PingSync-Portable-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

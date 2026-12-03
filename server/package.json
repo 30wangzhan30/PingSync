@@ -1,0 +1,21 @@
+{
+  "name": "@pingsync/server",
+  "version": "1.0.0",
+  "main": "dist/core.js",
+  "types": "dist/core.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsc -p tsconfig.json && node dist/index.js",
+    "start": "node dist/index.js",
+    "test": "node --test dist/core.test.js"
+  },
+  "dependencies": {
+    "@pingsync/shared": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.2"
+  }
+}

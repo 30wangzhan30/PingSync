@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: pingsync-relay-server
+    runtime: docker
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "3847"

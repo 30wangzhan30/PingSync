@@ -1,0 +1,23 @@
+{
+  "name": "pingsync-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PingSync — LOL-style multiplayer screen-overlay ping app & room chat (Desktop + GitHub Pages Web)",
+  "workspaces": [
+    "shared",
+    "server",
+    "desktop"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=shared run build",
+    "build:server": "npm --workspace=server run build",
+    "build:web": "npm run build:shared && npm --workspace=desktop run build:web",
+    "build:desktop": "npm run build:shared && npm run build:server && npm --workspace=desktop run build:electron",
+    "build:desktop:win": "npm run build:desktop && npm --workspace=desktop run package:win",
+    "build": "npm run build:shared && npm run build:server && npm --workspace=desktop run build:web && npm --workspace=desktop run build:electron",
+    "dev:server": "npm run build:shared && npm --workspace=server run dev",
+    "dev:web": "npm run build:shared && npm --workspace=desktop run dev:web",
+    "dev:desktop": "npm run build:shared && npm run build:server && npm --workspace=desktop run dev:electron",
+    "test": "npm run build:shared && npm run build:server && npm --workspace=server run test"
+  }
+}
