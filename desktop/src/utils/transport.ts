@@ -40,6 +40,30 @@ export interface ConnectRoomParams {
 
 const PEER_PREFIX = 'pingsync-room-v1-';
 
+const PEER_CONFIG = {
+  debug: 0,
+  config: {
+    iceServers: [
+      // Domestic & low-latency STUN servers (reachable in China)
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.qq.com:3478' },
+      { urls: 'stun:stun.chat.bilibili.com:3478' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' },
+      // Public OpenRelay TURN fallback for Symmetric NAT / strict corporate firewalls
+      {
+        urls: [
+          'turn:openrelay.metered.ca:80',
+          'turn:openrelay.metered.ca:443',
+          'turn:openrelay.metered.ca:443?transport=tcp',
+        ],
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+    ],
+  },
+};
+
 function makeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -276,7 +300,7 @@ export class RoomClient {
       if (params.action === 'create') {
         const roomId = requestedRoom.length >= 2 ? requestedRoom.slice(0, 16) : generateRoomCode(6);
         const peerId = `${PEER_PREFIX}${roomId}`;
-        const peer = new Peer(peerId, { debug: 0 });
+        const peer = new Peer(peerId, PEER_CONFIG);
         this.peer = peer;
         let settled = false;
 
@@ -352,22 +376,29 @@ export class RoomClient {
           return;
         }
 
-        const peer = new Peer({ debug: 0 });
+        const peer = new Peer(PEER_CONFIG);
         this.peer = peer;
         let settled = false;
+        let signalingReady = false;
 
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
             this.disconnect();
-            const msg = `连接 P2P 房间 ${roomId} 超时，请确认房主在线且网络支持 WebRTC`;
+            const msg = signalingReady
+              ? `连接 P2P 房间 ${roomId} 超时（WebRTC NAT 穿透受阻），建议双方刷新重试或切换 WebSocket 服务器模式`
+              : 'P2P 信令服务器连接超时，请检查网络或切换 WebSocket 服务器模式';
             this.callbacks.onError(msg);
             reject(new Error(msg));
           }
-        }, 14000);
+        }, 20000);
 
         peer.on('open', () => {
-          const conn = peer.connect(`${PEER_PREFIX}${roomId}`, { reliable: true });
+          signalingReady = true;
+          const conn = peer.connect(`${PEER_PREFIX}${roomId}`, {
+            reliable: true,
+            serialization: 'json',
+          });
           this.p2pGuestConn = conn;
 
           conn.on('open', () => {
