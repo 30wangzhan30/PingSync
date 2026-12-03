@@ -1,11 +1,30 @@
 import type { BuiltinIconId, BuiltinSoundPreset } from './defaultPings';
 
 export const MAX_ASSET_BYTES = 2 * 1024 * 1024; // 2MB per custom icon/sound
-export const MAX_ROOM_ASSETS_BYTES = 30 * 1024 * 1024; // 30MB per room cache
+export const MAX_BACKGROUND_BYTES = 10 * 1024 * 1024; // 10MB per original background image
+export const MAX_ROOM_ASSETS_BYTES = 60 * 1024 * 1024; // 60MB per room cache
 export const PING_RATE_LIMIT_MAX = 6;
 export const PING_RATE_LIMIT_WINDOW_MS = 5000;
 
 export type ConnectionMode = 'p2p' | 'ws';
+export type AssetKind = 'icon' | 'sound' | 'background';
+export type BackgroundFit = 'contain' | 'cover';
+
+export interface RoomMetaPayload {
+  title: string;
+  announcement: string;
+  backgroundUrl?: string;
+  backgroundHash?: string;
+  backgroundFit: BackgroundFit;
+  updatedAt: number;
+}
+
+export const DEFAULT_ROOM_META: RoomMetaPayload = {
+  title: 'PingSync',
+  announcement: '',
+  backgroundFit: 'contain',
+  updatedAt: 0,
+};
 
 export interface MemberInfo {
   id: string;
@@ -22,6 +41,7 @@ export interface RoomStatePayload {
   selfId: string;
   members: MemberInfo[];
   availableAssets: string[];
+  meta: RoomMetaPayload;
 }
 
 export interface PingEventPayload {
@@ -56,10 +76,18 @@ export interface ChatMessagePayload {
 
 export interface AssetPayload {
   hash: string;
-  kind: 'icon' | 'sound';
+  kind: AssetKind;
   mimeType: string;
   /** Complete data URL or raw base64 string */
   dataUrl: string;
+}
+
+export interface RoomMetaPatch {
+  title?: string;
+  announcement?: string;
+  backgroundUrl?: string | null;
+  backgroundHash?: string | null;
+  backgroundFit?: BackgroundFit;
 }
 
 // Client -> Server / Host messages
@@ -80,6 +108,10 @@ export type ClientMessage =
     }
   | {
       type: 'room:leave';
+    }
+  | {
+      type: 'room:update_meta';
+      patch: RoomMetaPatch;
     }
   | {
       type: 'ping:send';
@@ -116,6 +148,10 @@ export type ServerMessage =
       state: RoomStatePayload;
     }
   | {
+      type: 'room:meta';
+      meta: RoomMetaPayload;
+    }
+  | {
       type: 'ping:broadcast';
       ping: PingEventPayload;
     }
@@ -126,7 +162,7 @@ export type ServerMessage =
   | {
       type: 'asset:available';
       hash: string;
-      kind: 'icon' | 'sound';
+      kind: AssetKind;
     }
   | {
       type: 'asset:data';
@@ -265,4 +301,54 @@ export function generateRoomCode(length = 6): string {
 export function clamp01(n: number): number {
   if (!Number.isFinite(n)) return 0.5;
   return Math.max(0, Math.min(1, n));
+}
+
+export function isValidImageUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeRoomMeta(
+  current: RoomMetaPayload,
+  patch: RoomMetaPatch,
+): RoomMetaPayload {
+  const next: RoomMetaPayload = {
+    ...current,
+    updatedAt: Date.now(),
+  };
+
+  if (patch.title !== undefined) {
+    const cleaned = patch.title.trim().slice(0, 24);
+    next.title = cleaned || 'PingSync';
+  }
+  if (patch.announcement !== undefined) {
+    next.announcement = patch.announcement.trim().slice(0, 80);
+  }
+  if (patch.backgroundFit === 'contain' || patch.backgroundFit === 'cover') {
+    next.backgroundFit = patch.backgroundFit;
+  }
+  if (patch.backgroundUrl !== undefined) {
+    if (patch.backgroundUrl === null || patch.backgroundUrl.trim() === '') {
+      delete next.backgroundUrl;
+    } else if (isValidImageUrl(patch.backgroundUrl)) {
+      next.backgroundUrl = patch.backgroundUrl.trim();
+      delete next.backgroundHash;
+    }
+  }
+  if (patch.backgroundHash !== undefined) {
+    if (patch.backgroundHash === null || patch.backgroundHash.trim() === '') {
+      delete next.backgroundHash;
+    } else {
+      next.backgroundHash = patch.backgroundHash.trim();
+      delete next.backgroundUrl;
+    }
+  }
+
+  return next;
 }

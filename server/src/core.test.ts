@@ -158,7 +158,50 @@ test('PingSyncServer full room, ping, chat, custom asset sync, and rate limit fl
     assert.equal(chatMsg.message.text, '来了来了！');
     assert.equal(chatMsg.message.senderName, 'Bob');
 
-    // 7. Rate limiting after 6 rapid pings
+    // 7. Non-host cannot modify room meta
+    bob.send({
+      type: 'room:update_meta',
+      patch: { title: '非法修改' },
+    });
+    const notHostErr = await bob.nextOfType('error');
+    assert.equal(notHostErr.code, 'NOT_HOST');
+
+    // 8. Host updates room title, announcement, and online background URL -> broadcast to all
+    alice.send({
+      type: 'room:update_meta',
+      patch: {
+        title: '峡谷战术板',
+        announcement: '今晚五排冲大师',
+        backgroundUrl: 'https://example.com/map.png',
+        backgroundFit: 'cover',
+      },
+    });
+    const metaUpdate = await bob.nextOfType('room:meta');
+    assert.equal(metaUpdate.meta.title, '峡谷战术板');
+    assert.equal(metaUpdate.meta.announcement, '今晚五排冲大师');
+    assert.equal(metaUpdate.meta.backgroundUrl, 'https://example.com/map.png');
+    assert.equal(metaUpdate.meta.backgroundFit, 'cover');
+
+    // 9. Late joiner immediately receives current room meta in room:state
+    const charlie = await connectClient(url);
+    try {
+      charlie.send({
+        type: 'room:join',
+        roomId: 'TEST01',
+        password: 'secret',
+        nickname: 'Charlie',
+        color: '#34D399',
+      });
+      const charlieState = await charlie.nextOfType('room:state');
+      assert.equal(charlieState.state.meta.title, '峡谷战术板');
+      assert.equal(charlieState.state.meta.announcement, '今晚五排冲大师');
+      assert.equal(charlieState.state.meta.backgroundUrl, 'https://example.com/map.png');
+      assert.equal(charlieState.state.meta.backgroundFit, 'cover');
+    } finally {
+      await charlie.close();
+    }
+
+    // 10. Rate limiting after 6 rapid pings
     for (let i = 0; i < 6; i++) {
       alice.send({
         type: 'ping:send',

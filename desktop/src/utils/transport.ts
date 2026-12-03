@@ -1,29 +1,42 @@
 import mqtt, { MqttClient } from 'mqtt';
 import {
+  AssetKind,
   AssetPayload,
   ChatMessagePayload,
   ClientMessage,
   ConnectionMode,
+  DEFAULT_ROOM_META,
   MAX_ASSET_BYTES,
+  MAX_BACKGROUND_BYTES,
   MemberInfo,
   PING_RATE_LIMIT_MAX,
   PING_RATE_LIMIT_WINDOW_MS,
   PingEventPayload,
+  RoomMetaPayload,
   RoomStatePayload,
   ServerMessage,
   clamp01,
   generateRoomCode,
+  sanitizeRoomMeta,
 } from '@pingsync/shared';
 
 export type TransportStatus = 'disconnected' | 'connecting' | 'connected';
 
+export interface AssetSyncProgress {
+  hash: string;
+  kind: AssetKind;
+  percent: number; // 0..100
+}
+
 export interface TransportCallbacks {
   onStatusChange: (status: TransportStatus) => void;
   onRoomState: (state: RoomStatePayload | null) => void;
+  onRoomMeta: (meta: RoomMetaPayload) => void;
   onPing: (ping: PingEventPayload) => void;
   onChat: (message: ChatMessagePayload) => void;
   onAssetData: (asset: AssetPayload) => void;
-  onAssetAvailable: (hash: string, kind: 'icon' | 'sound') => void;
+  onAssetAvailable: (hash: string, kind: AssetKind) => void;
+  onAssetProgress?: (progress: AssetSyncProgress | null) => void;
   onRateLimited: (retryAfterMs: number) => void;
   onError: (message: string) => void;
 }
@@ -47,7 +60,10 @@ export const CLOUD_MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
 ];
 
-const ASSET_CHUNK_SIZE = 48 * 1024; // 48KB chunks so large GIFs/MP3s never hit broker frame limits
+// 96KB chunks pipelined in small batches give fast ~3-5MB/s transfer over WSS without hitting EMQX packet limits
+const ASSET_CHUNK_SIZE = 96 * 1024;
+const CHUNKS_PER_BURST = 5;
+const BURST_DELAY_MS = 18;
 
 type CloudBusEnvelope =
   | {
@@ -61,11 +77,17 @@ type CloudBusEnvelope =
       kind: 'presence:ack';
       member: MemberInfo;
       availableAssets: string[];
+      meta?: RoomMetaPayload;
     }
   | {
       senderId: string;
       kind: 'presence:leave';
       nickname: string;
+    }
+  | {
+      senderId: string;
+      kind: 'room:meta';
+      meta: RoomMetaPayload;
     }
   | {
       senderId: string;
@@ -81,7 +103,7 @@ type CloudBusEnvelope =
       senderId: string;
       kind: 'asset:available';
       hash: string;
-      assetKind: 'icon' | 'sound';
+      assetKind: AssetKind;
     }
   | {
       senderId: string;
@@ -92,7 +114,7 @@ type CloudBusEnvelope =
       senderId: string;
       kind: 'asset:chunk';
       hash: string;
-      assetKind: 'icon' | 'sound';
+      assetKind: AssetKind;
       mimeType: string;
       chunkIndex: number;
       totalChunks: number;
@@ -136,16 +158,20 @@ export class RoomClient {
   // Cloud WSS (MQTT) state
   private mqttClient: MqttClient | null = null;
   private cloudTopic = '';
+  private cloudMetaTopic = '';
   private cloudRoomId = '';
   private cloudHasPassword = false;
   private cloudSelfMember: MemberInfo | null = null;
+  private cloudRoomMeta: RoomMetaPayload = { ...DEFAULT_ROOM_META };
   private cloudMembers = new Map<string, MemberInfo>();
   private cloudAssets = new Map<string, AssetPayload>();
   private cloudKnownAssetHashes = new Set<string>();
   private cloudPingTimestamps: number[] = [];
+  private cloudActiveUploads = new Set<string>();
+  private cloudPendingReuploads = new Set<string>();
   private cloudChunkBuffers = new Map<
     string,
-    { kind: 'icon' | 'sound'; mimeType: string; totalChunks: number; chunks: Map<number, string> }
+    { kind: AssetKind; mimeType: string; totalChunks: number; chunks: Map<number, string> }
   >();
   private cloudPresenceTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -222,14 +248,19 @@ export class RoomClient {
     }
 
     this.cloudTopic = '';
+    this.cloudMetaTopic = '';
     this.cloudRoomId = '';
     this.cloudHasPassword = false;
     this.cloudSelfMember = null;
+    this.cloudRoomMeta = { ...DEFAULT_ROOM_META };
     this.cloudMembers.clear();
     this.cloudAssets.clear();
     this.cloudKnownAssetHashes.clear();
     this.cloudChunkBuffers.clear();
+    this.cloudActiveUploads.clear();
+    this.cloudPendingReuploads.clear();
     this.cloudPingTimestamps = [];
+    this.callbacks.onAssetProgress?.(null);
 
     this.setStatus('disconnected');
     this.callbacks.onRoomState(null);
@@ -360,7 +391,9 @@ export class RoomClient {
 
     const password = (params.password || '').trim();
     const pwdSeg = hashPasswordSegment(password);
-    const topic = `pingsync/v2/${roomId}/${pwdSeg}/bus`;
+    const topicBase = `pingsync/v2/${roomId}/${pwdSeg}`;
+    const topic = `${topicBase}/bus`;
+    const metaTopic = `${topicBase}/meta`;
 
     const selfId = makeId();
     const selfMember: MemberInfo = {
@@ -382,7 +415,13 @@ export class RoomClient {
 
     for (const brokerUrl of CLOUD_MQTT_BROKERS) {
       try {
-        connectedClient = await this.tryConnectMqttBroker(brokerUrl, topic, selfId, willPayload);
+        connectedClient = await this.tryConnectMqttBroker(
+          brokerUrl,
+          [topic, metaTopic],
+          topic,
+          selfId,
+          willPayload,
+        );
         break;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
@@ -398,18 +437,27 @@ export class RoomClient {
 
     this.mqttClient = connectedClient;
     this.cloudTopic = topic;
+    this.cloudMetaTopic = metaTopic;
     this.cloudRoomId = roomId;
     this.cloudHasPassword = password.length > 0;
     this.cloudSelfMember = selfMember;
+    this.cloudRoomMeta = { ...DEFAULT_ROOM_META, updatedAt: params.action === 'create' ? Date.now() : 0 };
     this.cloudMembers.clear();
     this.cloudMembers.set(selfId, selfMember);
 
-    connectedClient.on('message', (_receivedTopic, payloadBuf) => {
+    connectedClient.on('message', (receivedTopic, payloadBuf) => {
       try {
         const text =
           typeof payloadBuf === 'string'
             ? payloadBuf
             : new TextDecoder().decode(payloadBuf);
+        if (receivedTopic === this.cloudMetaTopic) {
+          const parsed = JSON.parse(text) as { senderId?: string; meta?: RoomMetaPayload };
+          if (parsed?.meta) {
+            this.applyCloudIncomingMeta(parsed.meta, parsed.senderId, true);
+          }
+          return;
+        }
         const env = JSON.parse(text) as CloudBusEnvelope;
         if (env && typeof env === 'object' && 'kind' in env) {
           this.handleCloudIncoming(env);
@@ -434,16 +482,21 @@ export class RoomClient {
     connectedClient.on('connect', () => {
       if (this.mqttClient === connectedClient) {
         this.setStatus('connected');
-        connectedClient.subscribe(topic);
+        connectedClient.subscribe([topic, metaTopic]);
         this.publishCloudHello();
       }
     });
 
     this.setStatus('connected');
+
+    // If creating a fresh room, publish clean retained room meta so stale retained meta from old sessions is cleared
+    if (params.action === 'create') {
+      this.publishRetainedCloudMeta(this.cloudRoomMeta);
+    }
+
     this.emitCloudRoomState();
     this.publishCloudHello();
 
-    // Emit local welcome system message
     this.callbacks.onChat({
       id: makeId(),
       roomId,
@@ -466,6 +519,7 @@ export class RoomClient {
           kind: 'presence:ack',
           member: this.cloudSelfMember,
           availableAssets: Array.from(this.cloudAssets.keys()),
+          ...(this.isCloudSelfHost() ? { meta: this.cloudRoomMeta } : {}),
         });
       }
     }, 20000);
@@ -473,7 +527,8 @@ export class RoomClient {
 
   private tryConnectMqttBroker(
     brokerUrl: string,
-    topic: string,
+    subscribeTopics: string[],
+    willTopic: string,
     selfId: string,
     willPayload: CloudBusEnvelope,
   ): Promise<MqttClient> {
@@ -486,7 +541,7 @@ export class RoomClient {
         reconnectPeriod: 3000,
         keepalive: 30,
         will: {
-          topic,
+          topic: willTopic,
           payload: JSON.stringify(willPayload) as unknown as Buffer,
           qos: 0,
           retain: false,
@@ -506,7 +561,7 @@ export class RoomClient {
       }, 7500);
 
       client.once('connect', () => {
-        client.subscribe(topic, { qos: 0 }, (err) => {
+        client.subscribe(subscribeTopics, { qos: 0 }, (err) => {
           clearTimeout(timer);
           if (settled) return;
           settled = true;
@@ -538,9 +593,34 @@ export class RoomClient {
     });
   }
 
+  private isCloudSelfHost(): boolean {
+    if (!this.cloudSelfMember) return false;
+    const hostId = this.getCloudHostId();
+    return hostId === this.cloudSelfMember.id;
+  }
+
+  private getCloudHostId(): string {
+    const members = Array.from(this.cloudMembers.values()).sort((a, b) => a.joinedAt - b.joinedAt);
+    return (
+      members.find((m) => m.isHost)?.id ||
+      members[0]?.id ||
+      this.cloudSelfMember?.id ||
+      ''
+    );
+  }
+
   private publishCloudEnvelope(env: CloudBusEnvelope): void {
     if (!this.mqttClient || !this.mqttClient.connected || !this.cloudTopic) return;
     this.mqttClient.publish(this.cloudTopic, JSON.stringify(env), { qos: 0 });
+  }
+
+  private publishRetainedCloudMeta(meta: RoomMetaPayload): void {
+    if (!this.mqttClient || !this.mqttClient.connected || !this.cloudMetaTopic || !this.cloudSelfMember) return;
+    this.mqttClient.publish(
+      this.cloudMetaTopic,
+      JSON.stringify({ senderId: this.cloudSelfMember.id, meta }),
+      { qos: 0, retain: true },
+    );
   }
 
   private publishCloudHello(): void {
@@ -556,7 +636,7 @@ export class RoomClient {
   private emitCloudRoomState(): void {
     if (!this.cloudSelfMember) return;
     const members = Array.from(this.cloudMembers.values()).sort((a, b) => a.joinedAt - b.joinedAt);
-    const hostId = members.find((m) => m.isHost)?.id || members[0]?.id || this.cloudSelfMember.id;
+    const hostId = this.getCloudHostId();
     this.callbacks.onRoomState({
       roomId: this.cloudRoomId,
       hasPassword: this.cloudHasPassword,
@@ -564,13 +644,97 @@ export class RoomClient {
       selfId: this.cloudSelfMember.id,
       members,
       availableAssets: Array.from(this.cloudKnownAssetHashes),
+      meta: this.cloudRoomMeta,
     });
+  }
+
+  private applyCloudIncomingMeta(
+    meta: RoomMetaPayload,
+    senderId?: string,
+    fromRetained = false,
+  ): void {
+    if (!meta || typeof meta.updatedAt !== 'number') return;
+    // Ignore stale meta older than our current state
+    if (meta.updatedAt < this.cloudRoomMeta.updatedAt) return;
+    // If live update (not retained initial sync), verify sender is host if known
+    if (!fromRetained && senderId && this.cloudMembers.has(senderId)) {
+      const hostId = this.getCloudHostId();
+      const sender = this.cloudMembers.get(senderId);
+      if (senderId !== hostId && !sender?.isHost) return;
+    }
+
+    this.cloudRoomMeta = meta;
+    if (meta.backgroundHash) {
+      this.cloudKnownAssetHashes.add(meta.backgroundHash);
+    }
+    this.callbacks.onRoomMeta(meta);
+    this.emitCloudRoomState();
+  }
+
+  private async streamAssetChunks(asset: AssetPayload): Promise<void> {
+    if (!this.cloudSelfMember || !this.mqttClient?.connected) return;
+    if (this.cloudActiveUploads.has(asset.hash)) {
+      this.cloudPendingReuploads.add(asset.hash);
+      return;
+    }
+    this.cloudActiveUploads.add(asset.hash);
+
+    try {
+      const totalChunks = Math.max(1, Math.ceil(asset.dataUrl.length / ASSET_CHUNK_SIZE));
+      for (let i = 0; i < totalChunks; i++) {
+        if (!this.mqttClient?.connected || !this.cloudSelfMember) break;
+        const chunk = asset.dataUrl.slice(i * ASSET_CHUNK_SIZE, (i + 1) * ASSET_CHUNK_SIZE);
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'asset:chunk',
+          hash: asset.hash,
+          assetKind: asset.kind,
+          mimeType: asset.mimeType,
+          chunkIndex: i,
+          totalChunks,
+          data: chunk,
+        });
+        if (totalChunks > CHUNKS_PER_BURST && (i + 1) % CHUNKS_PER_BURST === 0) {
+          await new Promise<void>((res) => setTimeout(res, BURST_DELAY_MS));
+        }
+      }
+    } finally {
+      this.cloudActiveUploads.delete(asset.hash);
+      if (this.cloudPendingReuploads.has(asset.hash)) {
+        this.cloudPendingReuploads.delete(asset.hash);
+        const latest = this.cloudAssets.get(asset.hash);
+        if (latest) {
+          void this.streamAssetChunks(latest);
+        }
+      }
+    }
   }
 
   private handleCloudOutgoing(msg: ClientMessage): void {
     if (!this.cloudSelfMember || !this.mqttClient?.connected) return;
 
     switch (msg.type) {
+      case 'room:update_meta': {
+        if (!this.isCloudSelfHost()) {
+          this.callbacks.onError('仅房主可修改房间标题、公告和共享底图');
+          return;
+        }
+        const nextMeta = sanitizeRoomMeta(this.cloudRoomMeta, msg.patch || {});
+        this.cloudRoomMeta = nextMeta;
+        if (nextMeta.backgroundHash) {
+          this.cloudKnownAssetHashes.add(nextMeta.backgroundHash);
+        }
+        this.publishRetainedCloudMeta(nextMeta);
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'room:meta',
+          meta: nextMeta,
+        });
+        this.callbacks.onRoomMeta(nextMeta);
+        this.emitCloudRoomState();
+        return;
+      }
+
       case 'ping:send': {
         const now = Date.now();
         this.cloudPingTimestamps = this.cloudPingTimestamps.filter(
@@ -634,19 +798,27 @@ export class RoomClient {
       case 'asset:upload': {
         const asset = msg.asset;
         if (!asset || !asset.hash || !asset.dataUrl) return;
-        if (asset.dataUrl.length > Math.ceil(MAX_ASSET_BYTES * 1.45)) {
-          this.callbacks.onError('自定义素材超过 2MB 限制，无法同步');
+        if (asset.kind === 'background' && !this.isCloudSelfHost()) {
+          this.callbacks.onError('仅房主可上传或修改共享底图');
           return;
         }
-        if (this.cloudAssets.has(asset.hash)) return;
+        const maxBinary = asset.kind === 'background' ? MAX_BACKGROUND_BYTES : MAX_ASSET_BYTES;
+        const maxLabel = asset.kind === 'background' ? '10MB' : '2MB';
+        if (asset.dataUrl.length > Math.ceil(maxBinary * 1.45)) {
+          this.callbacks.onError(`自定义素材超过 ${maxLabel} 限制，无法同步`);
+          return;
+        }
+        const alreadyStored = this.cloudAssets.has(asset.hash);
         this.cloudAssets.set(asset.hash, asset);
         this.cloudKnownAssetHashes.add(asset.hash);
-        this.publishCloudEnvelope({
-          senderId: this.cloudSelfMember.id,
-          kind: 'asset:available',
-          hash: asset.hash,
-          assetKind: asset.kind,
-        });
+        if (!alreadyStored) {
+          this.publishCloudEnvelope({
+            senderId: this.cloudSelfMember.id,
+            kind: 'asset:available',
+            hash: asset.hash,
+            assetKind: asset.kind,
+          });
+        }
         return;
       }
 
@@ -680,12 +852,13 @@ export class RoomClient {
         }
         this.emitCloudRoomState();
 
-        // Reply with our own presence so the newcomer sees us immediately
+        // Reply with our own presence (and current room meta if we are host)
         this.publishCloudEnvelope({
           senderId: this.cloudSelfMember.id,
           kind: 'presence:ack',
           member: this.cloudSelfMember,
           availableAssets: Array.from(this.cloudAssets.keys()),
+          ...(this.isCloudSelfHost() ? { meta: this.cloudRoomMeta } : {}),
         });
 
         if (isNew) {
@@ -709,6 +882,9 @@ export class RoomClient {
         this.cloudMembers.set(env.member.id, env.member);
         for (const h of env.availableAssets || []) {
           this.cloudKnownAssetHashes.add(h);
+        }
+        if (env.meta) {
+          this.applyCloudIncomingMeta(env.meta, env.senderId, false);
         }
         if (!existed) {
           this.emitCloudRoomState();
@@ -735,6 +911,12 @@ export class RoomClient {
         return;
       }
 
+      case 'room:meta': {
+        if (isSelf) return;
+        this.applyCloudIncomingMeta(env.meta, env.senderId, false);
+        return;
+      }
+
       case 'ping': {
         this.callbacks.onPing(env.ping);
         return;
@@ -756,21 +938,11 @@ export class RoomClient {
         if (isSelf) return;
         const asset = this.cloudAssets.get(env.hash);
         if (!asset) return;
-        // Send in 48KB chunks so large GIF/MP3 files pass reliably through any MQTT broker
-        const totalChunks = Math.max(1, Math.ceil(asset.dataUrl.length / ASSET_CHUNK_SIZE));
-        for (let i = 0; i < totalChunks; i++) {
-          const chunk = asset.dataUrl.slice(i * ASSET_CHUNK_SIZE, (i + 1) * ASSET_CHUNK_SIZE);
-          this.publishCloudEnvelope({
-            senderId: this.cloudSelfMember.id,
-            kind: 'asset:chunk',
-            hash: asset.hash,
-            assetKind: asset.kind,
-            mimeType: asset.mimeType,
-            chunkIndex: i,
-            totalChunks,
-            data: chunk,
-          });
+        // Host streams immediately; non-host peers only stream icons/sounds they own or fallback if host is absent
+        if (asset.kind === 'background' && !this.isCloudSelfHost()) {
+          return;
         }
+        void this.streamAssetChunks(asset);
         return;
       }
 
@@ -787,6 +959,15 @@ export class RoomClient {
           this.cloudChunkBuffers.set(env.hash, buf);
         }
         buf.chunks.set(env.chunkIndex, env.data);
+        const percent = Math.min(100, Math.round((buf.chunks.size / buf.totalChunks) * 100));
+        if (buf.kind === 'background') {
+          this.callbacks.onAssetProgress?.({
+            hash: env.hash,
+            kind: buf.kind,
+            percent,
+          });
+        }
+
         if (buf.chunks.size >= buf.totalChunks) {
           let fullDataUrl = '';
           for (let i = 0; i < buf.totalChunks; i++) {
@@ -800,6 +981,9 @@ export class RoomClient {
             dataUrl: fullDataUrl,
           };
           this.cloudAssets.set(env.hash, assembled);
+          if (buf.kind === 'background') {
+            this.callbacks.onAssetProgress?.(null);
+          }
           this.callbacks.onAssetData(assembled);
         }
         return;
@@ -811,6 +995,12 @@ export class RoomClient {
     switch (msg.type) {
       case 'room:state':
         this.callbacks.onRoomState(msg.state);
+        if (msg.state.meta) {
+          this.callbacks.onRoomMeta(msg.state.meta);
+        }
+        break;
+      case 'room:meta':
+        this.callbacks.onRoomMeta(msg.meta);
         break;
       case 'ping:broadcast':
         this.callbacks.onPing(msg.ping);

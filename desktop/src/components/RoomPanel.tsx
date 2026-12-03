@@ -1,13 +1,29 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AVATAR_COLORS,
+  BackgroundFit,
   ConnectionMode,
+  RoomMetaPatch,
+  RoomMetaPayload,
   RoomStatePayload,
   buildWebInviteUrl,
   decodeInviteCode,
   encodeInviteCode,
 } from '@pingsync/shared';
-import { Copy, Globe, KeyRound, Link2, LogOut, Radio, Server, Users } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  Crown,
+  Globe,
+  ImagePlus,
+  KeyRound,
+  Link2,
+  LogOut,
+  Radio,
+  Server,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import type { AppSettings, LocalHostStatus } from '../types';
 import type { TransportStatus } from '../utils/transport';
 
@@ -16,6 +32,9 @@ interface RoomPanelProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   status: TransportStatus;
   roomState: RoomStatePayload | null;
+  roomMeta: RoomMetaPayload;
+  isHost: boolean;
+  hasSharedBackground: boolean;
   activeMode: ConnectionMode | null;
   activePassword: string;
   localHostStatus: LocalHostStatus | null;
@@ -29,6 +48,10 @@ interface RoomPanelProps {
     serverUrl?: string;
   }) => Promise<void>;
   onDisconnect: () => void;
+  onUpdateRoomMeta: (patch: RoomMetaPatch) => void;
+  onUploadRoomBackground: (file: File | null, fit?: BackgroundFit) => Promise<void>;
+  onSetRoomBackgroundByUrl: (url: string, fit?: BackgroundFit) => boolean;
+  onClearRoomBackground: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -37,6 +60,9 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
   onUpdateSettings,
   status,
   roomState,
+  roomMeta,
+  isHost,
+  hasSharedBackground,
   activeMode,
   activePassword,
   localHostStatus,
@@ -44,6 +70,10 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
   onStopLocalHost,
   onConnectRoom,
   onDisconnect,
+  onUpdateRoomMeta,
+  onUploadRoomBackground,
+  onSetRoomBackgroundByUrl,
+  onClearRoomBackground,
   onNotify,
 }) => {
   const [mode, setMode] = useState<ConnectionMode>(settings.lastMode || 'p2p');
@@ -52,6 +82,17 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
   const [passwordInput, setPasswordInput] = useState('');
   const [invitePaste, setInvitePaste] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Host customization drafts
+  const [titleDraft, setTitleDraft] = useState(roomMeta.title);
+  const [announcementDraft, setAnnouncementDraft] = useState(roomMeta.announcement);
+  const [bgUrlDraft, setBgUrlDraft] = useState(roomMeta.backgroundUrl || '');
+
+  useEffect(() => {
+    setTitleDraft(roomMeta.title);
+    setAnnouncementDraft(roomMeta.announcement);
+    setBgUrlDraft(roomMeta.backgroundUrl || '');
+  }, [roomMeta.title, roomMeta.announcement, roomMeta.backgroundUrl]);
 
   const isElectron = Boolean(window.pingSync?.isElectron);
 
@@ -230,6 +271,144 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
             >
               <Copy size={14} /> 复制通用邀请口令（桌面/网页通用）
             </button>
+          </div>
+
+          {/* Host room title, announcement & shared background customization */}
+          <div
+            style={{
+              marginTop: 4,
+              paddingTop: 10,
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--gold)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                <Crown size={13} /> 房间自定义（同步全员）
+              </span>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {isHost ? '你是房主 · 可修改' : '仅房主可修改'}
+              </span>
+            </div>
+
+            {isHost ? (
+              <>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <input
+                    className="input"
+                    value={titleDraft}
+                    onChange={(e) => setTitleDraft(e.target.value.slice(0, 24))}
+                    placeholder="自定义标题（默认 PingSync）"
+                  />
+                  <input
+                    className="input"
+                    value={announcementDraft}
+                    onChange={(e) => setAnnouncementDraft(e.target.value.slice(0, 80))}
+                    placeholder="房间公告 / 副标题（可选，显示在顶部栏）"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-gold btn-sm"
+                    onClick={() => {
+                      onUpdateRoomMeta({
+                        title: titleDraft,
+                        announcement: announcementDraft,
+                      });
+                      onNotify('已更新房间标题与公告并同步给全员');
+                    }}
+                  >
+                    <Check size={14} /> 保存标题与公告并同步
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    共享底图（支持原图 ≤10MB 或在线图片链接）
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <label className="btn btn-primary btn-sm" style={{ margin: 0, flex: 1 }}>
+                      <ImagePlus size={13} /> 上传原图（≤10MB）
+                      <input
+                        type="file"
+                        accept="image/*"
+                        style={{ display: 'none' }}
+                        onChange={(e) => {
+                          void onUploadRoomBackground(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    {hasSharedBackground && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={onClearRoomBackground}
+                      >
+                        <Trash2 size={13} /> 清除底图
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="input"
+                      value={bgUrlDraft}
+                      onChange={(e) => setBgUrlDraft(e.target.value)}
+                      placeholder="或粘贴在线图片 URL (https://...)"
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ whiteSpace: 'nowrap' }}
+                      disabled={!bgUrlDraft.trim()}
+                      onClick={() => {
+                        onSetRoomBackgroundByUrl(bgUrlDraft);
+                      }}
+                    >
+                      应用链接
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${roomMeta.backgroundFit === 'contain' ? 'btn-primary' : ''}`}
+                      onClick={() => onUpdateRoomMeta({ backgroundFit: 'contain' })}
+                    >
+                      完整显示
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${roomMeta.backgroundFit === 'cover' ? 'btn-primary' : ''}`}
+                      onClick={() => onUpdateRoomMeta({ backgroundFit: 'cover' })}
+                    >
+                      铺满画布
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div>
+                  标题：<b style={{ color: '#f8fafc' }}>{roomMeta.title}</b>
+                </div>
+                {roomMeta.announcement && (
+                  <div>
+                    公告：<span style={{ color: '#e2e8f0' }}>{roomMeta.announcement}</span>
+                  </div>
+                )}
+                <div>
+                  共享底图：
+                  <span style={{ color: hasSharedBackground ? 'var(--emerald)' : 'var(--text-muted)' }}>
+                    {hasSharedBackground
+                      ? `已同步 (${roomMeta.backgroundFit === 'cover' ? '铺满画布' : '完整显示'})`
+                      : '房主暂未设置'}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       ) : (

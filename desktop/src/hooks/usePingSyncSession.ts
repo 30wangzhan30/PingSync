@@ -1,16 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type {
+import {
   AssetPayload,
+  BackgroundFit,
   ChatMessagePayload,
   ConnectionMode,
+  DEFAULT_ROOM_META,
+  MAX_BACKGROUND_BYTES,
   PingDefinition,
   PingEventPayload,
+  RoomMetaPatch,
+  RoomMetaPayload,
   RoomStatePayload,
+  isValidImageUrl,
+  sanitizeRoomMeta,
 } from '@pingsync/shared';
 import type { AppSettings } from '../types';
 import { createDefaultSettings, loadAppSettings, saveAppSettings } from '../utils/storage';
-import { RoomClient, TransportStatus } from '../utils/transport';
+import { AssetSyncProgress, RoomClient, TransportStatus } from '../utils/transport';
 import { soundEngine } from '../utils/soundEngine';
+import { readFileAsDataUrl, sha256Hex } from '../utils/hash';
 
 export interface UsePingSyncSessionOptions {
   onIncomingPing?: (ping: PingEventPayload, iconDataUrl?: string) => void;
@@ -22,6 +30,9 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [status, setStatus] = useState<TransportStatus>('disconnected');
   const [roomState, setRoomState] = useState<RoomStatePayload | null>(null);
+  const [roomMeta, setRoomMeta] = useState<RoomMetaPayload>(() => ({ ...DEFAULT_ROOM_META }));
+  const [sharedBackgroundUrl, setSharedBackgroundUrl] = useState<string | null>(null);
+  const [bgSyncProgress, setBgSyncProgress] = useState<AssetSyncProgress | null>(null);
   const [activeMode, setActiveMode] = useState<ConnectionMode | null>(null);
   const [activePassword, setActivePassword] = useState('');
   const [messages, setMessages] = useState<ChatMessagePayload[]>([]);
@@ -29,6 +40,12 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  const roomStateRef = useRef(roomState);
+  roomStateRef.current = roomState;
+
+  const roomMetaRef = useRef(roomMeta);
+  roomMetaRef.current = roomMeta;
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -39,6 +56,8 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
   const pendingSoundPlayRef = useRef<Map<string, number>>(new Map());
   const clientRef = useRef<RoomClient | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const isHost = Boolean(roomState && roomState.hostId === roomState.selfId);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -51,7 +70,6 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     void loadAppSettings().then((loaded) => {
       setSettings(loaded);
       setSettingsLoaded(true);
-      // Seed local asset cache with user's own custom icons/sounds
       for (const p of loaded.pings) {
         if (p.customIconHash && p.customIconDataUrl) {
           assetCacheRef.current.set(p.customIconHash, {
@@ -115,6 +133,30 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     clientRef.current?.send({ type: 'asset:request', hash });
   }, []);
 
+  const applyResolvedMeta = useCallback(
+    (meta: RoomMetaPayload) => {
+      setRoomMeta(meta);
+      if (meta.backgroundUrl) {
+        setSharedBackgroundUrl(meta.backgroundUrl);
+        setBgSyncProgress(null);
+      } else if (meta.backgroundHash) {
+        const cached = assetCacheRef.current.get(meta.backgroundHash);
+        if (cached) {
+          setSharedBackgroundUrl(cached.dataUrl);
+          setBgSyncProgress(null);
+        } else {
+          // Request original background image from host / server
+          requestedAssetsRef.current.delete(meta.backgroundHash);
+          requestAssetIfMissing(meta.backgroundHash);
+        }
+      } else {
+        setSharedBackgroundUrl(null);
+        setBgSyncProgress(null);
+      }
+    },
+    [requestAssetIfMissing],
+  );
+
   // Initialize RoomClient once
   useEffect(() => {
     const client = new RoomClient({
@@ -122,19 +164,26 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
       onRoomState: (state) => {
         setRoomState(state);
         if (state) {
-          // Upload local custom assets and prefetch room's available assets
+          if (state.meta) {
+            applyResolvedMeta(state.meta);
+          }
           uploadLocalAssetsToRoom(settingsRef.current.pings);
           for (const hash of state.availableAssets) {
             requestAssetIfMissing(hash);
           }
         }
       },
+      onRoomMeta: (meta) => {
+        applyResolvedMeta(meta);
+      },
+      onAssetProgress: (progress) => {
+        setBgSyncProgress(progress);
+      },
       onPing: (ping) => {
         const cur = settingsRef.current;
         if (cur.dnd) return;
         if (cur.mutedMemberIds.includes(ping.senderId)) return;
 
-        // Ensure custom assets are fetched
         if (ping.customIconHash) requestAssetIfMissing(ping.customIconHash);
         if (ping.customSoundHash) requestAssetIfMissing(ping.customSoundHash);
 
@@ -142,7 +191,6 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
           ? assetCacheRef.current.get(ping.customIconHash)?.dataUrl
           : undefined;
 
-        // Play audio
         if (ping.customSoundHash) {
           const soundAsset = assetCacheRef.current.get(ping.customSoundHash);
           if (soundAsset) {
@@ -167,6 +215,13 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
       onAssetData: (asset) => {
         assetCacheRef.current.set(asset.hash, asset);
         requestedAssetsRef.current.delete(asset.hash);
+
+        if (asset.kind === 'background' && roomMetaRef.current.backgroundHash === asset.hash) {
+          setSharedBackgroundUrl(asset.dataUrl);
+          setBgSyncProgress(null);
+          notify('已同步房主共享底图');
+        }
+
         const pendingTs = pendingSoundPlayRef.current.get(asset.hash);
         if (pendingTs && Date.now() - pendingTs < 1500) {
           pendingSoundPlayRef.current.delete(asset.hash);
@@ -187,7 +242,7 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     return () => {
       client.disconnect();
     };
-  }, [notify, requestAssetIfMissing, uploadLocalAssetsToRoom]);
+  }, [applyResolvedMeta, notify, requestAssetIfMissing, uploadLocalAssetsToRoom]);
 
   const connectRoom = useCallback(
     async (opts: {
@@ -199,6 +254,10 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     }) => {
       const cur = settingsRef.current;
       setMessages([]);
+      setRoomMeta({ ...DEFAULT_ROOM_META });
+      setSharedBackgroundUrl(null);
+      setBgSyncProgress(null);
+      requestedAssetsRef.current.clear();
       setActiveMode(opts.mode);
       setActivePassword(opts.password || '');
       try {
@@ -223,14 +282,106 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     setActiveMode(null);
     setActivePassword('');
     setRoomState(null);
+    setRoomMeta({ ...DEFAULT_ROOM_META });
+    setSharedBackgroundUrl(null);
+    setBgSyncProgress(null);
   }, []);
+
+  const updateRoomMeta = useCallback(
+    (patch: RoomMetaPatch) => {
+      const rs = roomStateRef.current;
+      const client = clientRef.current;
+      if (rs && client && client.getStatus() === 'connected') {
+        if (rs.hostId !== rs.selfId) {
+          notify('仅房主可修改房间标题、公告和共享底图');
+          return;
+        }
+        client.send({ type: 'room:update_meta', patch });
+      } else {
+        // Local preview mode when not in a room
+        const next = sanitizeRoomMeta(roomMetaRef.current, patch);
+        applyResolvedMeta(next);
+      }
+    },
+    [applyResolvedMeta, notify],
+  );
+
+  const uploadRoomBackground = useCallback(
+    async (file: File | null, fit?: BackgroundFit) => {
+      if (!file) return;
+      const rs = roomStateRef.current;
+      if (rs && rs.hostId !== rs.selfId) {
+        notify('仅房主可修改共享底图');
+        return;
+      }
+      if (file.size > MAX_BACKGROUND_BYTES) {
+        notify(`底图超过 10MB 上限（当前 ${(file.size / 1024 / 1024).toFixed(2)}MB），请换一张较小的图片`);
+        return;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const hash = await sha256Hex(dataUrl);
+        const asset: AssetPayload = {
+          hash,
+          kind: 'background',
+          mimeType: file.type || 'image/*',
+          dataUrl,
+        };
+        assetCacheRef.current.set(hash, asset);
+
+        const client = clientRef.current;
+        if (rs && client && client.getStatus() === 'connected') {
+          client.send({ type: 'asset:upload', asset });
+          client.send({
+            type: 'room:update_meta',
+            patch: {
+              backgroundHash: hash,
+              ...(fit ? { backgroundFit: fit } : {}),
+            },
+          });
+          notify('原图底图已更新并同步给全员');
+        } else {
+          const next = sanitizeRoomMeta(roomMetaRef.current, {
+            backgroundHash: hash,
+            ...(fit ? { backgroundFit: fit } : {}),
+          });
+          applyResolvedMeta(next);
+          notify('已切换本地预览底图');
+        }
+      } catch {
+        notify('读取底图文件失败，请重试');
+      }
+    },
+    [applyResolvedMeta, notify],
+  );
+
+  const setRoomBackgroundByUrl = useCallback(
+    (rawUrl: string, fit?: BackgroundFit) => {
+      const trimmed = rawUrl.trim();
+      if (!isValidImageUrl(trimmed)) {
+        notify('请输入有效的 http:// 或 https:// 图片链接');
+        return false;
+      }
+      updateRoomMeta({
+        backgroundUrl: trimmed,
+        ...(fit ? { backgroundFit: fit } : {}),
+      });
+      notify('已设置在线底图并同步给全员');
+      return true;
+    },
+    [notify, updateRoomMeta],
+  );
+
+  const clearRoomBackground = useCallback(() => {
+    updateRoomMeta({ backgroundUrl: null, backgroundHash: null });
+    notify('已清除共享底图');
+  }, [notify, updateRoomMeta]);
 
   const sendPing = useCallback(
     (pingDef: PingDefinition, x: number, y: number) => {
       const client = clientRef.current;
       const cur = settingsRef.current;
 
-      // Ensure local custom assets are cached & uploaded
       if (pingDef.customIconHash && pingDef.customIconDataUrl) {
         const asset: AssetPayload = {
           hash: pingDef.customIconHash,
@@ -270,7 +421,6 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
           customSoundHash: pingDef.customSoundHash,
         });
       } else {
-        // Local preview ping even when not in a room
         const localPing: PingEventPayload = {
           eventId: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           roomId: 'local',
@@ -330,6 +480,10 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     updateSettings,
     status,
     roomState,
+    roomMeta,
+    isHost,
+    sharedBackgroundUrl,
+    bgSyncProgress,
     activeMode,
     activePassword,
     messages,
@@ -337,6 +491,10 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     notify,
     connectRoom,
     disconnect,
+    updateRoomMeta,
+    uploadRoomBackground,
+    setRoomBackgroundByUrl,
+    clearRoomBackground,
     sendPing,
     sendChat,
     toggleMuteMember,

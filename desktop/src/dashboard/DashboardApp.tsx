@@ -127,10 +127,10 @@ export const DashboardApp: React.FC = () => {
       >
         <div style={{ padding: '4px 6px 12px', borderBottom: '1px solid var(--border)' }}>
           <div style={{ fontSize: 18, fontWeight: 800, color: 'var(--gold)', letterSpacing: 0.6 }}>
-            PingSync
+            {session.roomMeta.title || 'PingSync'}
           </div>
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-            LOL 联机屏幕信号覆盖层
+            {session.roomMeta.announcement || 'LOL 联机屏幕信号覆盖层'}
           </div>
         </div>
 
@@ -187,6 +187,9 @@ export const DashboardApp: React.FC = () => {
               onUpdateSettings={session.updateSettings}
               status={session.status}
               roomState={session.roomState}
+              roomMeta={session.roomMeta}
+              isHost={session.isHost}
+              hasSharedBackground={Boolean(session.sharedBackgroundUrl)}
               activeMode={session.activeMode}
               activePassword={session.activePassword}
               localHostStatus={localHostStatus}
@@ -194,6 +197,10 @@ export const DashboardApp: React.FC = () => {
               onStopLocalHost={handleStopLocalHost}
               onConnectRoom={session.connectRoom}
               onDisconnect={session.disconnect}
+              onUpdateRoomMeta={session.updateRoomMeta}
+              onUploadRoomBackground={session.uploadRoomBackground}
+              onSetRoomBackgroundByUrl={session.setRoomBackgroundByUrl}
+              onClearRoomBackground={session.clearRoomBackground}
               onNotify={session.notify}
             />
           </div>

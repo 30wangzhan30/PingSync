@@ -5,16 +5,20 @@ import {
   AssetPayload,
   ChatMessagePayload,
   ClientMessage,
+  DEFAULT_ROOM_META,
   MAX_ASSET_BYTES,
+  MAX_BACKGROUND_BYTES,
   MAX_ROOM_ASSETS_BYTES,
   MemberInfo,
   PING_RATE_LIMIT_MAX,
   PING_RATE_LIMIT_WINDOW_MS,
   PingEventPayload,
+  RoomMetaPayload,
   RoomStatePayload,
   ServerMessage,
   clamp01,
   generateRoomCode,
+  sanitizeRoomMeta,
 } from '@pingsync/shared';
 
 interface ClientSession {
@@ -35,6 +39,7 @@ interface RoomRecord {
   id: string;
   password: string;
   hostId: string;
+  meta: RoomMetaPayload;
   clients: Map<string, ClientSession>;
   assets: Map<string, StoredAsset>;
   totalAssetBytes: number;
@@ -80,7 +85,7 @@ export class PingSyncServer {
 
     this.wss = new WebSocketServer({
       server: this.httpServer,
-      maxPayload: 6 * 1024 * 1024, // 6MB max frame for base64 assets
+      maxPayload: 18 * 1024 * 1024, // 18MB max frame for up to 10MB original base64 backgrounds
     });
 
     this.wss.on('connection', (ws) => {
@@ -198,6 +203,7 @@ export class PingSyncServer {
         selfId: client.id,
         members,
         availableAssets,
+        meta: room.meta,
       };
       this.send(client.ws, { type: 'room:state', state });
     }
@@ -250,6 +256,7 @@ export class PingSyncServer {
           id: roomId,
           password: (msg.password || '').trim(),
           hostId: session.id,
+          meta: { ...DEFAULT_ROOM_META, updatedAt: Date.now() },
           clients: new Map([[session.id, session]]),
           assets: new Map(),
           totalAssetBytes: 0,
@@ -294,6 +301,23 @@ export class PingSyncServer {
 
       case 'room:leave': {
         this.leaveCurrentRoom(session);
+        return;
+      }
+
+      case 'room:update_meta': {
+        if (!session.roomId) return;
+        const room = this.rooms.get(session.roomId);
+        if (!room) return;
+        if (session.id !== room.hostId) {
+          this.send(session.ws, {
+            type: 'error',
+            code: 'NOT_HOST',
+            message: '仅房主可修改房间标题、公告和共享底图',
+          });
+          return;
+        }
+        room.meta = sanitizeRoomMeta(room.meta, msg.patch || {});
+        this.broadcastToRoom(room, { type: 'room:meta', meta: room.meta });
         return;
       }
 
@@ -363,23 +387,43 @@ export class PingSyncServer {
         if (!asset || !asset.hash || !asset.dataUrl) return;
         if (room.assets.has(asset.hash)) return;
 
-        const byteSize = Buffer.byteLength(asset.dataUrl, 'utf8');
-        // Base64 overhead is ~1.37x, allow up to ~2.8MB encoded for 2MB binary
-        if (byteSize > Math.ceil(MAX_ASSET_BYTES * 1.45)) {
+        if (asset.kind === 'background' && session.id !== room.hostId) {
           this.send(session.ws, {
             type: 'error',
-            code: 'ASSET_TOO_LARGE',
-            message: '自定义素材超过 2MB 限制，无法同步',
+            code: 'NOT_HOST',
+            message: '仅房主可上传或修改共享底图',
           });
           return;
         }
 
-        // Evict oldest assets if room cache exceeds limit
+        const byteSize = Buffer.byteLength(asset.dataUrl, 'utf8');
+        const maxBinary = asset.kind === 'background' ? MAX_BACKGROUND_BYTES : MAX_ASSET_BYTES;
+        const maxLabel = asset.kind === 'background' ? '10MB' : '2MB';
+        // Base64 overhead is ~1.37x
+        if (byteSize > Math.ceil(maxBinary * 1.45)) {
+          this.send(session.ws, {
+            type: 'error',
+            code: 'ASSET_TOO_LARGE',
+            message: `自定义素材超过 ${maxLabel} 限制，无法同步`,
+          });
+          return;
+        }
+
+        // Evict oldest assets if room cache exceeds limit (prefer keeping active background)
         while (room.totalAssetBytes + byteSize > MAX_ROOM_ASSETS_BYTES && room.assets.size > 0) {
-          const oldestKey = room.assets.keys().next().value;
-          if (!oldestKey) break;
-          const removed = room.assets.get(oldestKey);
-          room.assets.delete(oldestKey);
+          let evictKey: string | undefined;
+          for (const key of room.assets.keys()) {
+            if (key !== room.meta.backgroundHash) {
+              evictKey = key;
+              break;
+            }
+          }
+          if (!evictKey) {
+            evictKey = room.assets.keys().next().value;
+          }
+          if (!evictKey) break;
+          const removed = room.assets.get(evictKey);
+          room.assets.delete(evictKey);
           if (removed) room.totalAssetBytes -= removed.byteSize;
         }
 

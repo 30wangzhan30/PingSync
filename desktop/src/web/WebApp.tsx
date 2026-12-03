@@ -1,15 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
+  Check,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
+  ImagePlus,
   Maximize2,
+  Megaphone,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Settings,
   Sparkles,
+  Trash2,
   Users,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { decodeInviteCode, PingDefinition } from '@pingsync/shared';
 import { usePingSyncSession } from '../hooks/usePingSyncSession';
@@ -20,7 +28,6 @@ import { ChatPanel } from '../components/ChatPanel';
 import { PingManager } from '../components/PingManager';
 import { SettingsPanel } from '../components/SettingsPanel';
 import { ShareGuidePanel } from '../components/ShareGuidePanel';
-import { readFileAsDataUrl } from '../utils/hash';
 
 type SidebarTab = 'room' | 'chat' | 'pings' | 'guide' | 'settings';
 
@@ -28,7 +35,15 @@ export const WebApp: React.FC = () => {
   const [activePings, setActivePings] = useState<ActivePingItem[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tab, setTab] = useState<SidebarTab>('room');
-  const [stageBgUrl, setStageBgUrl] = useState<string | null>(null);
+  const [hideBgLocally, setHideBgLocally] = useState(false);
+
+  // Quick popovers on the stage for host
+  const [titlePopoverOpen, setTitlePopoverOpen] = useState(false);
+  const [bgPopoverOpen, setBgPopoverOpen] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('PingSync');
+  const [announcementDraft, setAnnouncementDraft] = useState('');
+  const [bgUrlDraft, setBgUrlDraft] = useState('');
+
   const [wheel, setWheel] = useState<{
     x: number;
     y: number;
@@ -54,6 +69,23 @@ export const WebApp: React.FC = () => {
       }, session.settings.pingDurationMs + 200);
     },
   });
+
+  const canEditRoomMeta = !session.roomState || session.isHost;
+  const effectiveBgUrl = hideBgLocally ? null : session.sharedBackgroundUrl;
+
+  // Sync browser tab title & quick popover drafts with roomMeta
+  useEffect(() => {
+    const t = session.roomMeta.title || 'PingSync';
+    document.title = t === 'PingSync' ? 'PingSync — LOL 风格联机打信号 & 房间聊天室' : `${t} — PingSync`;
+    setTitleDraft(t);
+    setAnnouncementDraft(session.roomMeta.announcement || '');
+    setBgUrlDraft(session.roomMeta.backgroundUrl || '');
+  }, [session.roomMeta]);
+
+  // Reset local hide toggle when host updates/clears background
+  useEffect(() => {
+    setHideBgLocally(false);
+  }, [session.sharedBackgroundUrl]);
 
   // Auto-join from GitHub Pages invite link (?mode=p2p&room=XXXXXX&pwd=...)
   useEffect(() => {
@@ -88,6 +120,11 @@ export const WebApp: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+
+      if (e.key === 'Escape') {
+        setTitlePopoverOpen(false);
+        setBgPopoverOpen(false);
+      }
 
       if (e.key.toLowerCase() === 'g') {
         e.preventDefault();
@@ -140,17 +177,6 @@ export const WebApp: React.FC = () => {
     setWheel(null);
   };
 
-  const handleUploadBg = async (file: File | null) => {
-    if (!file) return;
-    try {
-      const url = await readFileAsDataUrl(file);
-      setStageBgUrl(url);
-      session.notify('已切换信号画布背景图');
-    } catch {
-      session.notify('背景图读取失败');
-    }
-  };
-
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       void document.documentElement.requestFullscreen?.();
@@ -175,12 +201,16 @@ export const WebApp: React.FC = () => {
           position: 'relative',
           overflow: 'hidden',
           backgroundColor: '#070b14',
-          backgroundImage: stageBgUrl
-            ? `url(${stageBgUrl})`
+          backgroundImage: effectiveBgUrl
+            ? `url("${effectiveBgUrl.replace(/"/g, '%22')}")`
             : 'radial-gradient(circle at 20% 20%, rgba(56,189,248,0.09), transparent 45%), radial-gradient(circle at 80% 80%, rgba(245,196,81,0.08), transparent 45%), linear-gradient(rgba(148,163,184,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(148,163,184,0.06) 1px, transparent 1px)',
-          backgroundSize: stageBgUrl ? 'contain' : 'auto, auto, 44px 44px, 44px 44px',
+          backgroundSize: effectiveBgUrl
+            ? session.roomMeta.backgroundFit === 'cover'
+              ? 'cover'
+              : 'contain'
+            : 'auto, auto, 44px 44px, 44px 44px',
           backgroundPosition: 'center',
-          backgroundRepeat: stageBgUrl ? 'no-repeat' : 'repeat',
+          backgroundRepeat: effectiveBgUrl ? 'no-repeat' : 'repeat',
           cursor: 'crosshair',
         }}
       >
@@ -192,87 +222,340 @@ export const WebApp: React.FC = () => {
             left: 16,
             right: 16,
             display: 'flex',
-            alignItems: 'center',
+            alignItems: 'flex-start',
             justifyContent: 'space-between',
             gap: 8,
             pointerEvents: 'none',
-            zIndex: 20,
+            zIndex: 25,
           }}
         >
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              background: 'rgba(14, 22, 40, 0.85)',
-              backdropFilter: 'blur(8px)',
-              border: '1px solid var(--border)',
-              borderRadius: 12,
-              padding: '7px 14px',
-              pointerEvents: 'auto',
-            }}
-          >
-            <span style={{ fontWeight: 800, fontSize: 15, color: 'var(--gold)', letterSpacing: 0.5 }}>
-              PingSync
-            </span>
-            <span className={`badge ${session.roomState ? 'badge-online' : ''}`}>
-              {session.roomState
-                ? `房间 ${session.roomState.roomId} · ${session.roomState.members.length}人`
-                : '本地预览（加入房间即可联机）'}
-            </span>
-            {session.settings.dnd && (
-              <span className="badge" style={{ color: '#fda4af' }}>
-                <VolumeX size={12} /> 免打扰中
+          {/* Left: Room Brand Title + Announcement + Room Status */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, pointerEvents: 'auto', maxWidth: '62%' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                background: 'rgba(14, 22, 40, 0.88)',
+                backdropFilter: 'blur(8px)',
+                border: '1px solid var(--border)',
+                borderRadius: 12,
+                padding: '7px 12px',
+              }}
+            >
+              <span style={{ fontWeight: 800, fontSize: 15, color: 'var(--gold)', letterSpacing: 0.4 }}>
+                {session.roomMeta.title || 'PingSync'}
               </span>
+
+              {canEditRoomMeta && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ padding: '3px 6px', fontSize: 11 }}
+                  onClick={() => {
+                    setBgPopoverOpen(false);
+                    setTitlePopoverOpen((v) => !v);
+                  }}
+                  title="房主自定义标题与公告（同步给全员）"
+                >
+                  <Pencil size={12} />
+                </button>
+              )}
+
+              <span className={`badge ${session.roomState ? 'badge-online' : ''}`}>
+                {session.roomState
+                  ? `房间 ${session.roomState.roomId} · ${session.roomState.members.length}人`
+                  : '本地预览（加入房间即可联机）'}
+              </span>
+
+              {session.settings.dnd && (
+                <span className="badge" style={{ color: '#fda4af' }}>
+                  <VolumeX size={12} /> 免打扰中
+                </span>
+              )}
+            </div>
+
+            {session.roomMeta.announcement && (
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  background: 'rgba(14, 22, 40, 0.84)',
+                  backdropFilter: 'blur(8px)',
+                  border: '1px solid rgba(56, 189, 248, 0.32)',
+                  borderRadius: 10,
+                  padding: '5px 11px',
+                  fontSize: 12,
+                  color: '#e2e8f0',
+                  width: 'fit-content',
+                  maxWidth: '100%',
+                }}
+              >
+                <Megaphone size={13} color="#38bdf8" style={{ flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {session.roomMeta.announcement}
+                </span>
+              </div>
+            )}
+
+            {/* Host inline quick-edit popover for Title & Announcement */}
+            {titlePopoverOpen && canEditRoomMeta && (
+              <div
+                className="card"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                style={{
+                  width: 310,
+                  background: 'rgba(14, 22, 40, 0.96)',
+                  borderColor: 'var(--border-gold)',
+                  boxShadow: '0 12px 32px rgba(0,0,0,0.65)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--gold)' }}>
+                    自定义房间标题与公告（同步全员）
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: 3 }}
+                    onClick={() => setTitlePopoverOpen(false)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <input
+                  className="input"
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value.slice(0, 24))}
+                  placeholder="标题名称（默认 PingSync）"
+                />
+                <input
+                  className="input"
+                  value={announcementDraft}
+                  onChange={(e) => setAnnouncementDraft(e.target.value.slice(0, 80))}
+                  placeholder="公告 / 副标题（可选）"
+                />
+                <button
+                  type="button"
+                  className="btn btn-gold btn-sm"
+                  onClick={() => {
+                    session.updateRoomMeta({
+                      title: titleDraft,
+                      announcement: announcementDraft,
+                    });
+                    session.notify('已更新标题与公告并同步给全员');
+                    setTitlePopoverOpen(false);
+                  }}
+                >
+                  <Check size={13} /> 保存并同步
+                </button>
+              </div>
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: 6, pointerEvents: 'auto' }}>
-            <label className="btn btn-sm" style={{ background: 'rgba(14,22,40,0.85)' }}>
-              <ImageIcon size={13} /> 换底图
-              <input
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  void handleUploadBg(e.target.files?.[0] || null);
-                  e.target.value = '';
-                }}
-              />
-            </label>
-            {stageBgUrl && (
+          {/* Right: Background Controls + Fullscreen + Sidebar Toggle */}
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, pointerEvents: 'auto' }}>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {canEditRoomMeta ? (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${bgPopoverOpen ? 'btn-primary' : ''}`}
+                  style={{ background: bgPopoverOpen ? undefined : 'rgba(14,22,40,0.88)' }}
+                  onClick={() => {
+                    setTitlePopoverOpen(false);
+                    setBgPopoverOpen((v) => !v);
+                  }}
+                >
+                  <ImageIcon size={13} /> {session.roomState ? '共享底图' : '换底图'}
+                </button>
+              ) : (
+                session.sharedBackgroundUrl && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ background: 'rgba(14,22,40,0.88)' }}
+                    onClick={() => setHideBgLocally((v) => !v)}
+                    title="仅本地切换显示/隐藏房主共享底图"
+                  >
+                    {hideBgLocally ? <Eye size={13} /> : <EyeOff size={13} />}
+                    {hideBgLocally ? '显示底图' : '隐藏底图'}
+                  </button>
+                )
+              )}
+
               <button
                 type="button"
                 className="btn btn-sm"
-                style={{ background: 'rgba(14,22,40,0.85)' }}
-                onClick={() => setStageBgUrl(null)}
+                style={{ background: 'rgba(14,22,40,0.88)' }}
+                onClick={toggleFullscreen}
+                title="全屏画布"
               >
-                清除底图
+                <Maximize2 size={13} />
               </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ background: 'rgba(14,22,40,0.88)' }}
+                onClick={() => setSidebarOpen((v) => !v)}
+                title={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
+              >
+                {sidebarOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+              </button>
+            </div>
+
+            {/* Host Background Popover */}
+            {bgPopoverOpen && canEditRoomMeta && (
+              <div
+                className="card"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                style={{
+                  width: 330,
+                  background: 'rgba(14, 22, 40, 0.96)',
+                  borderColor: 'var(--border-gold)',
+                  boxShadow: '0 12px 32px rgba(0,0,0,0.65)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--gold)' }}>
+                    共享底图设置（原图 ≤10MB · 同步全员）
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ padding: 3 }}
+                    onClick={() => setBgPopoverOpen(false)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <label className="btn btn-primary btn-sm" style={{ margin: 0, flex: 1 }}>
+                    <ImagePlus size={13} /> 上传本地原图（≤10MB）
+                    <input
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        void session.uploadRoomBackground(e.target.files?.[0] || null);
+                        e.target.value = '';
+                        setBgPopoverOpen(false);
+                      }}
+                    />
+                  </label>
+                  {session.sharedBackgroundUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() => {
+                        session.clearRoomBackground();
+                        setBgPopoverOpen(false);
+                      }}
+                    >
+                      <Trash2 size={13} /> 清除
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input"
+                    value={bgUrlDraft}
+                    onChange={(e) => setBgUrlDraft(e.target.value)}
+                    placeholder="或粘贴在线图片 URL (https://...)"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-gold btn-sm"
+                    style={{ whiteSpace: 'nowrap' }}
+                    disabled={!bgUrlDraft.trim()}
+                    onClick={() => {
+                      if (session.setRoomBackgroundByUrl(bgUrlDraft)) {
+                        setBgPopoverOpen(false);
+                      }
+                    }}
+                  >
+                    应用
+                  </button>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${session.roomMeta.backgroundFit === 'contain' ? 'btn-primary' : ''}`}
+                    onClick={() => session.updateRoomMeta({ backgroundFit: 'contain' })}
+                  >
+                    完整显示
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${session.roomMeta.backgroundFit === 'cover' ? 'btn-primary' : ''}`}
+                    onClick={() => session.updateRoomMeta({ backgroundFit: 'cover' })}
+                  >
+                    铺满画布
+                  </button>
+                </div>
+              </div>
             )}
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ background: 'rgba(14,22,40,0.85)' }}
-              onClick={toggleFullscreen}
-              title="全屏画布"
-            >
-              <Maximize2 size={13} />
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ background: 'rgba(14,22,40,0.85)' }}
-              onClick={() => setSidebarOpen((v) => !v)}
-              title={sidebarOpen ? '收起侧边栏' : '展开侧边栏'}
-            >
-              {sidebarOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-            </button>
           </div>
         </div>
 
+        {/* Live Original Background Sync Progress Pill */}
+        {session.bgSyncProgress && (
+          <div
+            style={{
+              position: 'absolute',
+              top: 66,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              background: 'rgba(14, 22, 40, 0.94)',
+              border: '1px solid rgba(56, 189, 248, 0.55)',
+              color: '#bae6fd',
+              padding: '7px 16px',
+              borderRadius: 999,
+              fontSize: 12.5,
+              fontWeight: 600,
+              zIndex: 85,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.55)',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+            }}
+          >
+            <span>正在同步房主原图底图... {session.bgSyncProgress.percent}%</span>
+            <div
+              style={{
+                width: 80,
+                height: 6,
+                borderRadius: 999,
+                background: 'rgba(255,255,255,0.14)',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  width: `${session.bgSyncProgress.percent}%`,
+                  height: '100%',
+                  background: 'var(--cyan)',
+                  transition: 'width 0.1s linear',
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* Center hint when empty */}
-        {activePings.length === 0 && !stageBgUrl && (
+        {activePings.length === 0 && !effectiveBgUrl && (
           <div
             style={{
               position: 'absolute',
@@ -292,7 +575,7 @@ export const WebApp: React.FC = () => {
             <div style={{ fontSize: 13, lineHeight: 1.6 }}>
               也可直接按数字键 <b>1 ~ 6</b> 在鼠标位置瞬发信号。
               <br />
-              在右侧创建或加入房间后，你的信号与自定义音效将实时同步到队友屏幕上！
+              在右侧创建或加入房间后，房主可自定义标题、公告与共享底图并实时同步给全员！
             </div>
           </div>
         )}
@@ -396,11 +679,18 @@ export const WebApp: React.FC = () => {
                 onUpdateSettings={session.updateSettings}
                 status={session.status}
                 roomState={session.roomState}
+                roomMeta={session.roomMeta}
+                isHost={session.isHost}
+                hasSharedBackground={Boolean(session.sharedBackgroundUrl)}
                 activeMode={session.activeMode}
                 activePassword={session.activePassword}
                 localHostStatus={null}
                 onConnectRoom={session.connectRoom}
                 onDisconnect={session.disconnect}
+                onUpdateRoomMeta={session.updateRoomMeta}
+                onUploadRoomBackground={session.uploadRoomBackground}
+                onSetRoomBackgroundByUrl={session.setRoomBackgroundByUrl}
+                onClearRoomBackground={session.clearRoomBackground}
                 onNotify={session.notify}
               />
             )}
