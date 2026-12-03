@@ -13,7 +13,7 @@ export const ShareGuidePanel: React.FC = () => {
           <li>在仓库 <b>Settings → Pages → Source</b> 选择 <b>GitHub Actions</b>，等待约 1 分钟自动部署完成。</li>
           <li>你和好友直接打开生成的 <code>https://你的用户名.github.io/仓库名/</code> 链接即可使用。</li>
           <li>
-            任意一方在 <b>P2P 零后端直连</b> 模式下点击<b>“创建房间”</b>，然后点<b>“复制网页邀请链接”</b>发给别人，对方点开链接就能跨电脑同步打信号与聊天！
+            任意一方在 <b>云端免部署直连</b> 模式下点击<b>“创建房间”</b>，然后点<b>“复制网页邀请链接”</b>发给别人，对方点开链接就能跨电脑秒连同步打信号与聊天！
           </li>
         </ol>
       </div>
@@ -36,7 +36,7 @@ export const ShareGuidePanel: React.FC = () => {
         </div>
         <ul style={{ margin: '8px 0 0 18px', padding: 0, color: '#cbd5e1' }}>
           <li>
-            <b>P2P 零后端模式（默认）</b>：任何人打开网页或桌面端都可以直接点“创建房间”，无需服务器。
+            <b>云端免部署直连（默认，推荐）</b>：基于国内 WSS 云中继，免代理、穿防火墙，任何人打开网页或桌面端都可以直接创建/加入房间。
           </li>
           <li>
             <b>同局域网 / Tailscale 异地组网</b>：在桌面端切换到 WebSocket 模式，点击<b>“一键启动本机服务”</b>，把自动识别出的 <code>ws://IP:3847</code> 发给好友即可。

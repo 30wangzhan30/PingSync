@@ -201,7 +201,7 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
 
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <span className="badge badge-gold">
-              {activeMode === 'p2p' ? 'P2P 零后端直连' : 'WebSocket 服务器'}
+              {activeMode === 'p2p' ? '云端免部署直连' : 'WebSocket 服务器'}
             </span>
             <span className="badge">
               <Users size={12} /> {roomState.members.length} 人在线
@@ -242,21 +242,21 @@ export const RoomPanel: React.FC<RoomPanelProps> = ({
                 className={`btn btn-sm ${mode === 'p2p' ? 'btn-gold' : ''}`}
                 onClick={() => setMode('p2p')}
               >
-                <Globe size={14} /> P2P 零后端直连
+                <Globe size={14} /> 云端免部署直连
               </button>
               <button
                 type="button"
                 className={`btn btn-sm ${mode === 'ws' ? 'btn-primary' : ''}`}
                 onClick={() => setMode('ws')}
               >
-                <Server size={14} /> WebSocket 服务器
+                <Server size={14} /> 自定义 WebSocket
               </button>
             </div>
 
             <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
               {mode === 'p2p'
-                ? '无需部署服务器，GitHub Pages 与桌面端均直接跨电脑互联；房主保持在线即可。'
-                : '连接独立中继服（云端 wss:// 或局域网/本机开房 ws://），适合多人稳定同步。'}
+                ? '国内 WSS 云端直连，无需自建服务器、免代理、不受 NAT/防火墙限制，网页版与桌面端直接互通。'
+                : '连接自建中继服（云端 wss:// 或局域网/本机开房 ws://），适合局域网或私有部署。'}
             </div>
 
             {mode === 'ws' && (

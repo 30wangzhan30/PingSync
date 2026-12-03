@@ -1,4 +1,4 @@
-import Peer, { DataConnection } from 'peerjs';
+import mqtt, { MqttClient } from 'mqtt';
 import {
   AssetPayload,
   ChatMessagePayload,
@@ -38,31 +38,66 @@ export interface ConnectRoomParams {
   color: string;
 }
 
-const PEER_PREFIX = 'pingsync-room-v1-';
+/**
+ * China Mainland EMQX WSS broker first (low latency, no VPN needed),
+ * with global EMQX WSS broker as automatic fallback.
+ */
+export const CLOUD_MQTT_BROKERS = [
+  'wss://broker-cn.emqx.io:8084/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
+];
 
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: [
-      // Domestic & low-latency STUN servers (reachable in China)
-      { urls: 'stun:stun.miwifi.com:3478' },
-      { urls: 'stun:stun.qq.com:3478' },
-      { urls: 'stun:stun.chat.bilibili.com:3478' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.l.google.com:19302' },
-      // Public OpenRelay TURN fallback for Symmetric NAT / strict corporate firewalls
-      {
-        urls: [
-          'turn:openrelay.metered.ca:80',
-          'turn:openrelay.metered.ca:443',
-          'turn:openrelay.metered.ca:443?transport=tcp',
-        ],
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-    ],
-  },
-};
+const ASSET_CHUNK_SIZE = 48 * 1024; // 48KB chunks so large GIFs/MP3s never hit broker frame limits
+
+type CloudBusEnvelope =
+  | {
+      senderId: string;
+      kind: 'presence:hello';
+      member: MemberInfo;
+      availableAssets: string[];
+    }
+  | {
+      senderId: string;
+      kind: 'presence:ack';
+      member: MemberInfo;
+      availableAssets: string[];
+    }
+  | {
+      senderId: string;
+      kind: 'presence:leave';
+      nickname: string;
+    }
+  | {
+      senderId: string;
+      kind: 'ping';
+      ping: PingEventPayload;
+    }
+  | {
+      senderId: string;
+      kind: 'chat';
+      message: ChatMessagePayload;
+    }
+  | {
+      senderId: string;
+      kind: 'asset:available';
+      hash: string;
+      assetKind: 'icon' | 'sound';
+    }
+  | {
+      senderId: string;
+      kind: 'asset:request';
+      hash: string;
+    }
+  | {
+      senderId: string;
+      kind: 'asset:chunk';
+      hash: string;
+      assetKind: 'icon' | 'sound';
+      mimeType: string;
+      chunkIndex: number;
+      totalChunks: number;
+      data: string;
+    };
 
 function makeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -71,32 +106,48 @@ function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function hashPasswordSegment(password: string): string {
+  const clean = password.trim();
+  if (!clean) return 'open';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 16777619);
+    h2 = Math.imul(h2 ^ ch, 2246822507);
+  }
+  return `p${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
 /**
  * Unified room client supporting both:
- * - Zero-backend P2P (WebRTC / PeerJS) — works out-of-the-box on GitHub Pages
- * - WebSocket Relay Server — works with cloud server or Electron local-host server
+ * - Zero-backend Cloud WSS Relay (MQTT over WSS via broker-cn.emqx.io + fallback) — 100% firewall/NAT proof
+ * - Self-hosted / LAN WebSocket Relay Server (ws:// or wss://)
  */
 export class RoomClient {
   private callbacks: TransportCallbacks;
   private mode: ConnectionMode | null = null;
   private status: TransportStatus = 'disconnected';
+
+  // Custom WebSocket server state
   private ws: WebSocket | null = null;
   private wsHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-  // P2P state
-  private peer: Peer | null = null;
-  private p2pIsHost = false;
-  private p2pGuestConn: DataConnection | null = null;
-  private p2pRoomId = '';
-  private p2pPassword = '';
-  private p2pHostId = '';
-  private p2pHostMember: MemberInfo | null = null;
-  private p2pHostPingTimestamps: number[] = [];
-  private p2pClients = new Map<
+  // Cloud WSS (MQTT) state
+  private mqttClient: MqttClient | null = null;
+  private cloudTopic = '';
+  private cloudRoomId = '';
+  private cloudHasPassword = false;
+  private cloudSelfMember: MemberInfo | null = null;
+  private cloudMembers = new Map<string, MemberInfo>();
+  private cloudAssets = new Map<string, AssetPayload>();
+  private cloudKnownAssetHashes = new Set<string>();
+  private cloudPingTimestamps: number[] = [];
+  private cloudChunkBuffers = new Map<
     string,
-    { conn: DataConnection; member: MemberInfo; pingTimestamps: number[] }
+    { kind: 'icon' | 'sound'; mimeType: string; totalChunks: number; chunks: Map<number, string> }
   >();
-  private p2pAssets = new Map<string, AssetPayload>();
+  private cloudPresenceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(callbacks: TransportCallbacks) {
     this.callbacks = callbacks;
@@ -123,7 +174,7 @@ export class RoomClient {
     if (params.mode === 'ws') {
       await this.connectWs(params);
     } else {
-      await this.connectP2P(params);
+      await this.connectCloudRelay(params);
     }
   }
 
@@ -145,36 +196,41 @@ export class RoomClient {
       this.ws = null;
     }
 
-    if (this.p2pGuestConn) {
+    if (this.cloudPresenceTimer) {
+      clearInterval(this.cloudPresenceTimer);
+      this.cloudPresenceTimer = null;
+    }
+    if (this.mqttClient) {
+      if (this.cloudTopic && this.cloudSelfMember && this.mqttClient.connected) {
+        try {
+          const leaveMsg: CloudBusEnvelope = {
+            senderId: this.cloudSelfMember.id,
+            kind: 'presence:leave',
+            nickname: this.cloudSelfMember.nickname,
+          };
+          this.mqttClient.publish(this.cloudTopic, JSON.stringify(leaveMsg));
+        } catch {
+          // ignore
+        }
+      }
       try {
-        this.p2pGuestConn.send({ type: 'room:leave' } satisfies ClientMessage);
-        this.p2pGuestConn.close();
+        this.mqttClient.end(true);
       } catch {
         // ignore
       }
-      this.p2pGuestConn = null;
+      this.mqttClient = null;
     }
-    for (const entry of this.p2pClients.values()) {
-      try {
-        entry.conn.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.p2pClients.clear();
-    this.p2pAssets.clear();
-    if (this.peer) {
-      try {
-        this.peer.destroy();
-      } catch {
-        // ignore
-      }
-      this.peer = null;
-    }
-    this.p2pIsHost = false;
-    this.p2pHostMember = null;
-    this.p2pRoomId = '';
-    this.p2pPassword = '';
+
+    this.cloudTopic = '';
+    this.cloudRoomId = '';
+    this.cloudHasPassword = false;
+    this.cloudSelfMember = null;
+    this.cloudMembers.clear();
+    this.cloudAssets.clear();
+    this.cloudKnownAssetHashes.clear();
+    this.cloudChunkBuffers.clear();
+    this.cloudPingTimestamps = [];
+
     this.setStatus('disconnected');
     this.callbacks.onRoomState(null);
   }
@@ -188,15 +244,11 @@ export class RoomClient {
     }
 
     if (this.mode === 'p2p') {
-      if (this.p2pIsHost) {
-        this.handleP2PHostMessage(this.p2pHostId, msg);
-      } else if (this.p2pGuestConn && this.p2pGuestConn.open) {
-        this.p2pGuestConn.send(msg);
-      }
+      this.handleCloudOutgoing(msg);
     }
   }
 
-  // ==================== WebSocket Mode ====================
+  // ==================== Custom WebSocket Server Mode ====================
 
   private connectWs(params: ConnectRoomParams): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -288,258 +340,258 @@ export class RoomClient {
     });
   }
 
-  // ==================== Zero-Backend P2P Mode ====================
+  // ==================== Zero-Backend Cloud WSS Relay Mode (MQTT) ====================
 
-  private connectP2P(params: ConnectRoomParams): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const requestedRoom = (params.roomId || '')
-        .trim()
-        .toUpperCase()
-        .replace(/[^A-Z0-9_-]/g, '');
+  private async connectCloudRelay(params: ConnectRoomParams): Promise<void> {
+    const requestedRoom = (params.roomId || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '');
 
-      if (params.action === 'create') {
-        const roomId = requestedRoom.length >= 2 ? requestedRoom.slice(0, 16) : generateRoomCode(6);
-        const peerId = `${PEER_PREFIX}${roomId}`;
-        const peer = new Peer(peerId, PEER_CONFIG);
-        this.peer = peer;
-        let settled = false;
+    let roomId = requestedRoom;
+    if (params.action === 'create') {
+      roomId = requestedRoom.length >= 2 ? requestedRoom.slice(0, 16) : generateRoomCode(6);
+    } else if (!roomId) {
+      this.setStatus('disconnected');
+      const msg = '请输入房间号';
+      this.callbacks.onError(msg);
+      throw new Error(msg);
+    }
 
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            this.disconnect();
-            const msg = 'P2P 信令连接超时，请检查网络或切换 WebSocket 服务器模式';
-            this.callbacks.onError(msg);
-            reject(new Error(msg));
-          }
-        }, 12000);
+    const password = (params.password || '').trim();
+    const pwdSeg = hashPasswordSegment(password);
+    const topic = `pingsync/v2/${roomId}/${pwdSeg}/bus`;
 
-        peer.on('open', (id) => {
-          clearTimeout(timer);
-          settled = true;
-          this.p2pIsHost = true;
-          this.p2pRoomId = roomId;
-          this.p2pPassword = (params.password || '').trim();
-          this.p2pHostId = id;
-          this.p2pHostMember = {
-            id,
-            nickname: (params.nickname || '房主').trim().slice(0, 20) || '房主',
-            color: params.color || '#38BDF8',
-            isHost: true,
-            joinedAt: Date.now(),
-          };
-          this.setStatus('connected');
-          this.broadcastP2PRoomState();
-          this.broadcastP2PSystemChat(`${this.p2pHostMember.nickname} 创建了 P2P 房间 ${roomId}`);
-          resolve();
-        });
+    const selfId = makeId();
+    const selfMember: MemberInfo = {
+      id: selfId,
+      nickname: (params.nickname || '玩家').trim().slice(0, 20) || '玩家',
+      color: params.color || '#38BDF8',
+      isHost: params.action === 'create',
+      joinedAt: Date.now(),
+    };
 
-        peer.on('connection', (conn) => {
-          const clientId = conn.peer || makeId();
-          conn.on('data', (raw) => {
-            const msg = raw as ClientMessage;
-            if (msg && typeof msg === 'object' && 'type' in msg) {
-              this.handleP2PGuestIncoming(clientId, conn, msg);
-            }
-          });
-          conn.on('close', () => {
-            const existing = this.p2pClients.get(clientId);
-            if (existing) {
-              this.p2pClients.delete(clientId);
-              this.broadcastP2PSystemChat(`${existing.member.nickname} 离开了房间`);
-              this.broadcastP2PRoomState();
-            }
-          });
-        });
+    const willPayload: CloudBusEnvelope = {
+      senderId: selfId,
+      kind: 'presence:leave',
+      nickname: selfMember.nickname,
+    };
 
-        peer.on('error', (err) => {
-          clearTimeout(timer);
-          const friendly =
-            err.type === 'unavailable-id'
-              ? `P2P 房间 ${roomId} 已被占用，请换一个房间号或选择“加入房间”`
-              : `P2P 连接异常 (${err.type || 'unknown'})：${err.message || '请稍后重试'}`;
-          this.callbacks.onError(friendly);
-          if (!settled) {
-            settled = true;
-            this.disconnect();
-            reject(new Error(friendly));
-          }
-        });
-      } else {
-        // Guest joining an existing P2P room
-        const roomId = requestedRoom;
-        if (!roomId) {
-          this.setStatus('disconnected');
-          const msg = '请输入房间号';
-          this.callbacks.onError(msg);
-          reject(new Error(msg));
-          return;
+    let connectedClient: MqttClient | null = null;
+    let lastError = '无法连接云端中继服务器，请检查网络连接';
+
+    for (const brokerUrl of CLOUD_MQTT_BROKERS) {
+      try {
+        connectedClient = await this.tryConnectMqttBroker(brokerUrl, topic, selfId, willPayload);
+        break;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (!connectedClient) {
+      this.setStatus('disconnected');
+      const friendly = `云端直连超时（${lastError}），请检查网络或切换自定义 WebSocket 服务器模式`;
+      this.callbacks.onError(friendly);
+      throw new Error(friendly);
+    }
+
+    this.mqttClient = connectedClient;
+    this.cloudTopic = topic;
+    this.cloudRoomId = roomId;
+    this.cloudHasPassword = password.length > 0;
+    this.cloudSelfMember = selfMember;
+    this.cloudMembers.clear();
+    this.cloudMembers.set(selfId, selfMember);
+
+    connectedClient.on('message', (_receivedTopic, payloadBuf) => {
+      try {
+        const text =
+          typeof payloadBuf === 'string'
+            ? payloadBuf
+            : new TextDecoder().decode(payloadBuf);
+        const env = JSON.parse(text) as CloudBusEnvelope;
+        if (env && typeof env === 'object' && 'kind' in env) {
+          this.handleCloudIncoming(env);
         }
+      } catch {
+        // ignore malformed packets
+      }
+    });
 
-        const peer = new Peer(PEER_CONFIG);
-        this.peer = peer;
-        let settled = false;
-        let signalingReady = false;
+    connectedClient.on('close', () => {
+      if (this.mqttClient === connectedClient && this.status === 'connected') {
+        this.setStatus('connecting');
+      }
+    });
 
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            this.disconnect();
-            const msg = signalingReady
-              ? `连接 P2P 房间 ${roomId} 超时（WebRTC NAT 穿透受阻），建议双方刷新重试或切换 WebSocket 服务器模式`
-              : 'P2P 信令服务器连接超时，请检查网络或切换 WebSocket 服务器模式';
-            this.callbacks.onError(msg);
-            reject(new Error(msg));
-          }
-        }, 20000);
+    connectedClient.on('reconnect', () => {
+      if (this.mqttClient === connectedClient) {
+        this.setStatus('connecting');
+      }
+    });
 
-        peer.on('open', () => {
-          signalingReady = true;
-          const conn = peer.connect(`${PEER_PREFIX}${roomId}`, {
-            reliable: true,
-            serialization: 'json',
-          });
-          this.p2pGuestConn = conn;
+    connectedClient.on('connect', () => {
+      if (this.mqttClient === connectedClient) {
+        this.setStatus('connected');
+        connectedClient.subscribe(topic);
+        this.publishCloudHello();
+      }
+    });
 
-          conn.on('open', () => {
-            clearTimeout(timer);
-            settled = true;
-            this.p2pIsHost = false;
-            this.p2pRoomId = roomId;
-            this.setStatus('connected');
-            conn.send({
-              type: 'room:join',
-              roomId,
-              password: params.password,
-              nickname: params.nickname,
-              color: params.color,
-            } satisfies ClientMessage);
-            resolve();
-          });
+    this.setStatus('connected');
+    this.emitCloudRoomState();
+    this.publishCloudHello();
 
-          conn.on('data', (raw) => {
-            const msg = raw as ServerMessage;
-            if (msg && typeof msg === 'object' && 'type' in msg) {
-              this.dispatchServerMessage(msg);
-            }
-          });
+    // Emit local welcome system message
+    this.callbacks.onChat({
+      id: makeId(),
+      roomId,
+      senderId: 'system',
+      senderName: '系统',
+      senderColor: '#94A3B8',
+      text:
+        params.action === 'create'
+          ? `${selfMember.nickname} 创建了云端房间 ${roomId}`
+          : `${selfMember.nickname} 加入了云端房间 ${roomId}`,
+      timestamp: Date.now(),
+      isSystem: true,
+    });
 
-          conn.on('close', () => {
-            if (this.p2pGuestConn === conn) {
-              this.callbacks.onError('与房主的 P2P 连接已断开');
-              this.disconnect();
-            }
-          });
-
-          conn.on('error', (err) => {
-            if (!settled) {
-              clearTimeout(timer);
-              settled = true;
-              const msg = `无法连接到 P2P 房间 ${roomId}：${err.message || '请确认房间号正确'}`;
-              this.callbacks.onError(msg);
-              this.disconnect();
-              reject(new Error(msg));
-            }
-          });
-        });
-
-        peer.on('error', (err) => {
-          clearTimeout(timer);
-          const friendly =
-            err.type === 'peer-unavailable'
-              ? `未找到 P2P 房间 ${roomId}，请确认房主仍在房间内`
-              : `P2P 连接异常 (${err.type || 'unknown'})：${err.message || '请稍后重试'}`;
-          this.callbacks.onError(friendly);
-          if (!settled) {
-            settled = true;
-            this.disconnect();
-            reject(new Error(friendly));
-          }
+    // Periodic presence refresh every 20s to keep member list accurate
+    this.cloudPresenceTimer = setInterval(() => {
+      if (this.mqttClient?.connected && this.cloudSelfMember) {
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'presence:ack',
+          member: this.cloudSelfMember,
+          availableAssets: Array.from(this.cloudAssets.keys()),
         });
       }
+    }, 20000);
+  }
+
+  private tryConnectMqttBroker(
+    brokerUrl: string,
+    topic: string,
+    selfId: string,
+    willPayload: CloudBusEnvelope,
+  ): Promise<MqttClient> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const client = mqtt.connect(brokerUrl, {
+        clientId: `pingsync_${selfId.slice(0, 12)}_${Math.random().toString(36).slice(2, 6)}`,
+        clean: true,
+        connectTimeout: 7000,
+        reconnectPeriod: 3000,
+        keepalive: 30,
+        will: {
+          topic,
+          payload: JSON.stringify(willPayload) as unknown as Buffer,
+          qos: 0,
+          retain: false,
+        },
+      });
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            client.end(true);
+          } catch {
+            // ignore
+          }
+          reject(new Error(`连接 ${brokerUrl} 超时`));
+        }
+      }, 7500);
+
+      client.once('connect', () => {
+        client.subscribe(topic, { qos: 0 }, (err) => {
+          clearTimeout(timer);
+          if (settled) return;
+          settled = true;
+          if (err) {
+            try {
+              client.end(true);
+            } catch {
+              // ignore
+            }
+            reject(err);
+          } else {
+            resolve(client);
+          }
+        });
+      });
+
+      client.once('error', (err) => {
+        if (!settled) {
+          clearTimeout(timer);
+          settled = true;
+          try {
+            client.end(true);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        }
+      });
     });
   }
 
-  private handleP2PGuestIncoming(clientId: string, conn: DataConnection, msg: ClientMessage): void {
-    if (msg.type === 'room:join') {
-      if (this.p2pPassword && this.p2pPassword !== (msg.password || '').trim()) {
-        conn.send({
-          type: 'error',
-          code: 'INVALID_PASSWORD',
-          message: '房间密码不正确',
-        } satisfies ServerMessage);
-        setTimeout(() => conn.close(), 150);
-        return;
-      }
-      const member: MemberInfo = {
-        id: clientId,
-        nickname: (msg.nickname || '玩家').trim().slice(0, 20) || '玩家',
-        color: msg.color || '#F5C451',
-        isHost: false,
-        joinedAt: Date.now(),
-      };
-      this.p2pClients.set(clientId, { conn, member, pingTimestamps: [] });
-      this.broadcastP2PRoomState();
-      this.broadcastP2PSystemChat(`${member.nickname} 加入了房间`);
-      return;
-    }
-
-    if (msg.type === 'room:leave') {
-      const existing = this.p2pClients.get(clientId);
-      if (existing) {
-        this.p2pClients.delete(clientId);
-        this.broadcastP2PSystemChat(`${existing.member.nickname} 离开了房间`);
-        this.broadcastP2PRoomState();
-      }
-      conn.close();
-      return;
-    }
-
-    if (!this.p2pClients.has(clientId)) return;
-    this.handleP2PHostMessage(clientId, msg);
+  private publishCloudEnvelope(env: CloudBusEnvelope): void {
+    if (!this.mqttClient || !this.mqttClient.connected || !this.cloudTopic) return;
+    this.mqttClient.publish(this.cloudTopic, JSON.stringify(env), { qos: 0 });
   }
 
-  private handleP2PHostMessage(senderId: string, msg: ClientMessage): void {
-    const isHostSender = senderId === this.p2pHostId;
-    const senderMember = isHostSender
-      ? this.p2pHostMember
-      : this.p2pClients.get(senderId)?.member ?? null;
-    if (!senderMember) return;
+  private publishCloudHello(): void {
+    if (!this.cloudSelfMember) return;
+    this.publishCloudEnvelope({
+      senderId: this.cloudSelfMember.id,
+      kind: 'presence:hello',
+      member: this.cloudSelfMember,
+      availableAssets: Array.from(this.cloudAssets.keys()),
+    });
+  }
 
-    const sendToSender = (payload: ServerMessage) => {
-      if (isHostSender) {
-        this.dispatchServerMessage(payload);
-      } else {
-        const entry = this.p2pClients.get(senderId);
-        if (entry?.conn.open) entry.conn.send(payload);
-      }
-    };
+  private emitCloudRoomState(): void {
+    if (!this.cloudSelfMember) return;
+    const members = Array.from(this.cloudMembers.values()).sort((a, b) => a.joinedAt - b.joinedAt);
+    const hostId = members.find((m) => m.isHost)?.id || members[0]?.id || this.cloudSelfMember.id;
+    this.callbacks.onRoomState({
+      roomId: this.cloudRoomId,
+      hasPassword: this.cloudHasPassword,
+      hostId,
+      selfId: this.cloudSelfMember.id,
+      members,
+      availableAssets: Array.from(this.cloudKnownAssetHashes),
+    });
+  }
+
+  private handleCloudOutgoing(msg: ClientMessage): void {
+    if (!this.cloudSelfMember || !this.mqttClient?.connected) return;
 
     switch (msg.type) {
       case 'ping:send': {
         const now = Date.now();
-        const timestamps = isHostSender
-          ? this.p2pHostPingTimestamps
-          : this.p2pClients.get(senderId)!.pingTimestamps;
-        const recent = timestamps.filter((ts) => now - ts < PING_RATE_LIMIT_WINDOW_MS);
-        if (recent.length >= PING_RATE_LIMIT_MAX) {
-          const retryAfterMs = Math.max(200, PING_RATE_LIMIT_WINDOW_MS - (now - recent[0]));
-          sendToSender({ type: 'ping:rate_limited', retryAfterMs });
+        this.cloudPingTimestamps = this.cloudPingTimestamps.filter(
+          (ts) => now - ts < PING_RATE_LIMIT_WINDOW_MS,
+        );
+        if (this.cloudPingTimestamps.length >= PING_RATE_LIMIT_MAX) {
+          const retryAfterMs = Math.max(
+            200,
+            PING_RATE_LIMIT_WINDOW_MS - (now - this.cloudPingTimestamps[0]),
+          );
+          this.callbacks.onRateLimited(retryAfterMs);
           return;
         }
-        recent.push(now);
-        if (isHostSender) {
-          this.p2pHostPingTimestamps = recent;
-        } else {
-          this.p2pClients.get(senderId)!.pingTimestamps = recent;
-        }
+        this.cloudPingTimestamps.push(now);
 
         const ping: PingEventPayload = {
           eventId: makeId(),
-          roomId: this.p2pRoomId,
-          senderId: senderMember.id,
-          senderName: senderMember.nickname,
-          senderColor: senderMember.color,
+          roomId: this.cloudRoomId,
+          senderId: this.cloudSelfMember.id,
+          senderName: this.cloudSelfMember.nickname,
+          senderColor: this.cloudSelfMember.color,
           x: clamp01(msg.x),
           y: clamp01(msg.y),
           pingId: msg.pingId,
@@ -551,7 +603,11 @@ export class RoomClient {
           customSoundHash: msg.customSoundHash,
           timestamp: now,
         };
-        this.broadcastP2P({ type: 'ping:broadcast', ping });
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'ping',
+          ping,
+        });
         return;
       }
 
@@ -560,14 +616,18 @@ export class RoomClient {
         if (!text) return;
         const message: ChatMessagePayload = {
           id: makeId(),
-          roomId: this.p2pRoomId,
-          senderId: senderMember.id,
-          senderName: senderMember.nickname,
-          senderColor: senderMember.color,
+          roomId: this.cloudRoomId,
+          senderId: this.cloudSelfMember.id,
+          senderName: this.cloudSelfMember.nickname,
+          senderColor: this.cloudSelfMember.color,
           text,
           timestamp: Date.now(),
         };
-        this.broadcastP2P({ type: 'chat:broadcast', message });
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'chat',
+          message,
+        });
         return;
       }
 
@@ -575,93 +635,176 @@ export class RoomClient {
         const asset = msg.asset;
         if (!asset || !asset.hash || !asset.dataUrl) return;
         if (asset.dataUrl.length > Math.ceil(MAX_ASSET_BYTES * 1.45)) {
-          sendToSender({
-            type: 'error',
-            code: 'ASSET_TOO_LARGE',
-            message: '自定义素材超过 2MB 限制，无法同步',
-          });
+          this.callbacks.onError('自定义素材超过 2MB 限制，无法同步');
           return;
         }
-        if (this.p2pAssets.has(asset.hash)) return;
-        this.p2pAssets.set(asset.hash, asset);
-        this.broadcastP2P(
-          { type: 'asset:available', hash: asset.hash, kind: asset.kind },
-          senderId,
-        );
+        if (this.cloudAssets.has(asset.hash)) return;
+        this.cloudAssets.set(asset.hash, asset);
+        this.cloudKnownAssetHashes.add(asset.hash);
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'asset:available',
+          hash: asset.hash,
+          assetKind: asset.kind,
+        });
         return;
       }
 
       case 'asset:request': {
-        const asset = this.p2pAssets.get(msg.hash);
-        if (asset) {
-          sendToSender({ type: 'asset:data', asset });
-        }
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'asset:request',
+          hash: msg.hash,
+        });
+        return;
+      }
+
+      case 'room:leave': {
+        this.disconnect();
         return;
       }
     }
   }
 
-  private broadcastP2P(msg: ServerMessage, excludeId?: string): void {
-    if (excludeId !== this.p2pHostId) {
-      this.dispatchServerMessage(msg);
-    }
-    for (const [id, entry] of this.p2pClients.entries()) {
-      if (excludeId && id === excludeId) continue;
-      if (entry.conn.open) {
-        entry.conn.send(msg);
+  private handleCloudIncoming(env: CloudBusEnvelope): void {
+    if (!this.cloudSelfMember) return;
+    const isSelf = env.senderId === this.cloudSelfMember.id;
+
+    switch (env.kind) {
+      case 'presence:hello': {
+        if (isSelf) return;
+        const isNew = !this.cloudMembers.has(env.member.id);
+        this.cloudMembers.set(env.member.id, env.member);
+        for (const h of env.availableAssets || []) {
+          this.cloudKnownAssetHashes.add(h);
+        }
+        this.emitCloudRoomState();
+
+        // Reply with our own presence so the newcomer sees us immediately
+        this.publishCloudEnvelope({
+          senderId: this.cloudSelfMember.id,
+          kind: 'presence:ack',
+          member: this.cloudSelfMember,
+          availableAssets: Array.from(this.cloudAssets.keys()),
+        });
+
+        if (isNew) {
+          this.callbacks.onChat({
+            id: makeId(),
+            roomId: this.cloudRoomId,
+            senderId: 'system',
+            senderName: '系统',
+            senderColor: '#94A3B8',
+            text: `${env.member.nickname} 加入了房间`,
+            timestamp: Date.now(),
+            isSystem: true,
+          });
+        }
+        return;
+      }
+
+      case 'presence:ack': {
+        if (isSelf) return;
+        const existed = this.cloudMembers.has(env.member.id);
+        this.cloudMembers.set(env.member.id, env.member);
+        for (const h of env.availableAssets || []) {
+          this.cloudKnownAssetHashes.add(h);
+        }
+        if (!existed) {
+          this.emitCloudRoomState();
+        }
+        return;
+      }
+
+      case 'presence:leave': {
+        if (isSelf) return;
+        const existed = this.cloudMembers.delete(env.senderId);
+        if (existed) {
+          this.emitCloudRoomState();
+          this.callbacks.onChat({
+            id: makeId(),
+            roomId: this.cloudRoomId,
+            senderId: 'system',
+            senderName: '系统',
+            senderColor: '#94A3B8',
+            text: `${env.nickname || '成员'} 离开了房间`,
+            timestamp: Date.now(),
+            isSystem: true,
+          });
+        }
+        return;
+      }
+
+      case 'ping': {
+        this.callbacks.onPing(env.ping);
+        return;
+      }
+
+      case 'chat': {
+        this.callbacks.onChat(env.message);
+        return;
+      }
+
+      case 'asset:available': {
+        if (isSelf) return;
+        this.cloudKnownAssetHashes.add(env.hash);
+        this.callbacks.onAssetAvailable(env.hash, env.assetKind);
+        return;
+      }
+
+      case 'asset:request': {
+        if (isSelf) return;
+        const asset = this.cloudAssets.get(env.hash);
+        if (!asset) return;
+        // Send in 48KB chunks so large GIF/MP3 files pass reliably through any MQTT broker
+        const totalChunks = Math.max(1, Math.ceil(asset.dataUrl.length / ASSET_CHUNK_SIZE));
+        for (let i = 0; i < totalChunks; i++) {
+          const chunk = asset.dataUrl.slice(i * ASSET_CHUNK_SIZE, (i + 1) * ASSET_CHUNK_SIZE);
+          this.publishCloudEnvelope({
+            senderId: this.cloudSelfMember.id,
+            kind: 'asset:chunk',
+            hash: asset.hash,
+            assetKind: asset.kind,
+            mimeType: asset.mimeType,
+            chunkIndex: i,
+            totalChunks,
+            data: chunk,
+          });
+        }
+        return;
+      }
+
+      case 'asset:chunk': {
+        if (isSelf || this.cloudAssets.has(env.hash)) return;
+        let buf = this.cloudChunkBuffers.get(env.hash);
+        if (!buf) {
+          buf = {
+            kind: env.assetKind,
+            mimeType: env.mimeType,
+            totalChunks: env.totalChunks,
+            chunks: new Map(),
+          };
+          this.cloudChunkBuffers.set(env.hash, buf);
+        }
+        buf.chunks.set(env.chunkIndex, env.data);
+        if (buf.chunks.size >= buf.totalChunks) {
+          let fullDataUrl = '';
+          for (let i = 0; i < buf.totalChunks; i++) {
+            fullDataUrl += buf.chunks.get(i) || '';
+          }
+          this.cloudChunkBuffers.delete(env.hash);
+          const assembled: AssetPayload = {
+            hash: env.hash,
+            kind: buf.kind,
+            mimeType: buf.mimeType,
+            dataUrl: fullDataUrl,
+          };
+          this.cloudAssets.set(env.hash, assembled);
+          this.callbacks.onAssetData(assembled);
+        }
+        return;
       }
     }
-  }
-
-  private broadcastP2PRoomState(): void {
-    if (!this.p2pHostMember) return;
-    const members: MemberInfo[] = [
-      this.p2pHostMember,
-      ...Array.from(this.p2pClients.values()).map((c) => c.member),
-    ];
-    const availableAssets = Array.from(this.p2pAssets.keys());
-
-    this.dispatchServerMessage({
-      type: 'room:state',
-      state: {
-        roomId: this.p2pRoomId,
-        hasPassword: this.p2pPassword.length > 0,
-        hostId: this.p2pHostId,
-        selfId: this.p2pHostId,
-        members,
-        availableAssets,
-      },
-    });
-
-    for (const [id, entry] of this.p2pClients.entries()) {
-      if (entry.conn.open) {
-        entry.conn.send({
-          type: 'room:state',
-          state: {
-            roomId: this.p2pRoomId,
-            hasPassword: this.p2pPassword.length > 0,
-            hostId: this.p2pHostId,
-            selfId: id,
-            members,
-            availableAssets,
-          },
-        } satisfies ServerMessage);
-      }
-    }
-  }
-
-  private broadcastP2PSystemChat(text: string): void {
-    const message: ChatMessagePayload = {
-      id: makeId(),
-      roomId: this.p2pRoomId,
-      senderId: 'system',
-      senderName: '系统',
-      senderColor: '#94A3B8',
-      text,
-      timestamp: Date.now(),
-      isSystem: true,
-    };
-    this.broadcastP2P({ type: 'chat:broadcast', message });
   }
 
   private dispatchServerMessage(msg: ServerMessage): void {
