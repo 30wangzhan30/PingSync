@@ -134,16 +134,31 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
   }, []);
 
   const applyResolvedMeta = useCallback(
-    (meta: RoomMetaPayload) => {
+    (meta: RoomMetaPayload, notifyChange = false) => {
+      const prev = roomMetaRef.current;
+      const bgUrlChanged = meta.backgroundUrl !== prev.backgroundUrl;
+      const bgCleared =
+        !meta.backgroundUrl &&
+        !meta.backgroundHash &&
+        Boolean(prev.backgroundUrl || prev.backgroundHash);
+      const titleOrAnnChanged =
+        meta.title !== prev.title || meta.announcement !== prev.announcement;
+
       setRoomMeta(meta);
       if (meta.backgroundUrl) {
         setSharedBackgroundUrl(meta.backgroundUrl);
         setBgSyncProgress(null);
+        if (notifyChange && bgUrlChanged) {
+          notify('房主已更新共享底图');
+        }
       } else if (meta.backgroundHash) {
         const cached = assetCacheRef.current.get(meta.backgroundHash);
         if (cached) {
           setSharedBackgroundUrl(cached.dataUrl);
           setBgSyncProgress(null);
+          if (notifyChange && meta.backgroundHash !== prev.backgroundHash) {
+            notify('房主已更新共享底图');
+          }
         } else {
           // Request original background image from host / server
           requestedAssetsRef.current.delete(meta.backgroundHash);
@@ -152,9 +167,16 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
       } else {
         setSharedBackgroundUrl(null);
         setBgSyncProgress(null);
+        if (notifyChange && bgCleared) {
+          notify('房主已清除共享底图');
+        }
+      }
+
+      if (notifyChange && titleOrAnnChanged && !bgUrlChanged && !bgCleared) {
+        notify(`房主已更新房间信息：${meta.title}`);
       }
     },
-    [requestAssetIfMissing],
+    [notify, requestAssetIfMissing],
   );
 
   // Initialize RoomClient once
@@ -174,7 +196,9 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
         }
       },
       onRoomMeta: (meta) => {
-        applyResolvedMeta(meta);
+        const rs = roomStateRef.current;
+        const isSelfHost = Boolean(rs && rs.hostId === rs.selfId);
+        applyResolvedMeta(meta, !isSelfHost);
       },
       onAssetProgress: (progress) => {
         setBgSyncProgress(progress);

@@ -410,48 +410,29 @@ export class RoomClient {
       nickname: selfMember.nickname,
     };
 
-    let connectedClient: MqttClient | null = null;
-    let lastError = '无法连接云端中继服务器，请检查网络连接';
-
-    for (const brokerUrl of CLOUD_MQTT_BROKERS) {
-      try {
-        connectedClient = await this.tryConnectMqttBroker(
-          brokerUrl,
-          [topic, metaTopic],
-          topic,
-          selfId,
-          willPayload,
-        );
-        break;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    if (!connectedClient) {
-      this.setStatus('disconnected');
-      const friendly = `云端直连超时（${lastError}），请检查网络或切换自定义 WebSocket 服务器模式`;
-      this.callbacks.onError(friendly);
-      throw new Error(friendly);
-    }
-
-    this.mqttClient = connectedClient;
+    // Prepare room state BEFORE subscribing so retained meta messages arriving
+    // right on subscribe are never missed!
+    const isCreator = params.action === 'create';
     this.cloudTopic = topic;
     this.cloudMetaTopic = metaTopic;
     this.cloudRoomId = roomId;
     this.cloudHasPassword = password.length > 0;
     this.cloudSelfMember = selfMember;
-    this.cloudRoomMeta = { ...DEFAULT_ROOM_META, updatedAt: params.action === 'create' ? Date.now() : 0 };
+    this.cloudRoomMeta = { ...DEFAULT_ROOM_META, revision: 0, updatedAt: isCreator ? Date.now() : 0 };
     this.cloudMembers.clear();
     this.cloudMembers.set(selfId, selfMember);
 
-    connectedClient.on('message', (receivedTopic, payloadBuf) => {
+    const handleRawMqttMessage = (receivedTopic: string, payloadBuf: Buffer | Uint8Array | string) => {
       try {
         const text =
           typeof payloadBuf === 'string'
             ? payloadBuf
             : new TextDecoder().decode(payloadBuf);
         if (receivedTopic === this.cloudMetaTopic) {
+          // A host creating a fresh room overwrites any stale retained meta rather than adopting it
+          if (isCreator && this.cloudMembers.size <= 1 && this.cloudRoomMeta.revision === 0) {
+            return;
+          }
           const parsed = JSON.parse(text) as { senderId?: string; meta?: RoomMetaPayload };
           if (parsed?.meta) {
             this.applyCloudIncomingMeta(parsed.meta, parsed.senderId, true);
@@ -465,7 +446,40 @@ export class RoomClient {
       } catch {
         // ignore malformed packets
       }
-    });
+    };
+
+    let connectedClient: MqttClient | null = null;
+    let lastError = '无法连接云端中继服务器，请检查网络连接';
+
+    for (const brokerUrl of CLOUD_MQTT_BROKERS) {
+      try {
+        connectedClient = await this.tryConnectMqttBroker(
+          brokerUrl,
+          [topic, metaTopic],
+          topic,
+          selfId,
+          willPayload,
+          handleRawMqttMessage,
+        );
+        break;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (!connectedClient) {
+      this.cloudTopic = '';
+      this.cloudMetaTopic = '';
+      this.cloudRoomId = '';
+      this.cloudSelfMember = null;
+      this.cloudMembers.clear();
+      this.setStatus('disconnected');
+      const friendly = `云端直连超时（${lastError}），请检查网络或切换自定义 WebSocket 服务器模式`;
+      this.callbacks.onError(friendly);
+      throw new Error(friendly);
+    }
+
+    this.mqttClient = connectedClient;
 
     connectedClient.on('close', () => {
       if (this.mqttClient === connectedClient && this.status === 'connected') {
@@ -490,7 +504,7 @@ export class RoomClient {
     this.setStatus('connected');
 
     // If creating a fresh room, publish clean retained room meta so stale retained meta from old sessions is cleared
-    if (params.action === 'create') {
+    if (isCreator) {
       this.publishRetainedCloudMeta(this.cloudRoomMeta);
     }
 
@@ -531,13 +545,14 @@ export class RoomClient {
     willTopic: string,
     selfId: string,
     willPayload: CloudBusEnvelope,
+    onMessage: (topic: string, payload: Buffer | Uint8Array | string) => void,
   ): Promise<MqttClient> {
     return new Promise((resolve, reject) => {
       let settled = false;
       const client = mqtt.connect(brokerUrl, {
         clientId: `pingsync_${selfId.slice(0, 12)}_${Math.random().toString(36).slice(2, 6)}`,
         clean: true,
-        connectTimeout: 7000,
+        connectTimeout: 10000,
         reconnectPeriod: 3000,
         keepalive: 30,
         will: {
@@ -547,6 +562,9 @@ export class RoomClient {
           retain: false,
         },
       });
+
+      // Bind message handler BEFORE subscribing so retained room meta is never missed
+      client.on('message', onMessage);
 
       const timer = setTimeout(() => {
         if (!settled) {
@@ -558,7 +576,7 @@ export class RoomClient {
           }
           reject(new Error(`连接 ${brokerUrl} 超时`));
         }
-      }, 7500);
+      }, 10500);
 
       client.once('connect', () => {
         client.subscribe(subscribeTopics, { qos: 0 }, (err) => {
@@ -653,9 +671,25 @@ export class RoomClient {
     senderId?: string,
     fromRetained = false,
   ): void {
-    if (!meta || typeof meta.updatedAt !== 'number') return;
-    // Ignore stale meta older than our current state
-    if (meta.updatedAt < this.cloudRoomMeta.updatedAt) return;
+    if (!meta) return;
+    const incomingRev = typeof meta.revision === 'number' ? meta.revision : 0;
+    const currentRev = typeof this.cloudRoomMeta.revision === 'number' ? this.cloudRoomMeta.revision : 0;
+
+    // Ignore strictly older revisions (monotonic revision avoids cross-PC clock skew bugs)
+    if (incomingRev < currentRev) return;
+
+    // Skip duplicate identical snapshots (e.g. periodic presence:ack or retained replay)
+    if (
+      incomingRev === currentRev &&
+      meta.title === this.cloudRoomMeta.title &&
+      meta.announcement === this.cloudRoomMeta.announcement &&
+      meta.backgroundUrl === this.cloudRoomMeta.backgroundUrl &&
+      meta.backgroundHash === this.cloudRoomMeta.backgroundHash &&
+      meta.backgroundFit === this.cloudRoomMeta.backgroundFit
+    ) {
+      return;
+    }
+
     // If live update (not retained initial sync), verify sender is host if known
     if (!fromRetained && senderId && this.cloudMembers.has(senderId)) {
       const hostId = this.getCloudHostId();
@@ -663,11 +697,15 @@ export class RoomClient {
       if (senderId !== hostId && !sender?.isHost) return;
     }
 
-    this.cloudRoomMeta = meta;
+    this.cloudRoomMeta = {
+      ...DEFAULT_ROOM_META,
+      ...meta,
+      revision: incomingRev,
+    };
     if (meta.backgroundHash) {
       this.cloudKnownAssetHashes.add(meta.backgroundHash);
     }
-    this.callbacks.onRoomMeta(meta);
+    this.callbacks.onRoomMeta(this.cloudRoomMeta);
     this.emitCloudRoomState();
   }
 

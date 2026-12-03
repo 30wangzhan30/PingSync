@@ -16,6 +16,7 @@ export interface RoomMetaPayload {
   backgroundUrl?: string;
   backgroundHash?: string;
   backgroundFit: BackgroundFit;
+  revision: number;
   updatedAt: number;
 }
 
@@ -23,6 +24,7 @@ export const DEFAULT_ROOM_META: RoomMetaPayload = {
   title: 'PingSync',
   announcement: '',
   backgroundFit: 'contain',
+  revision: 0,
   updatedAt: 0,
 };
 
@@ -320,6 +322,7 @@ export function sanitizeRoomMeta(
 ): RoomMetaPayload {
   const next: RoomMetaPayload = {
     ...current,
+    revision: (typeof current.revision === 'number' ? current.revision : 0) + 1,
     updatedAt: Date.now(),
   };
 

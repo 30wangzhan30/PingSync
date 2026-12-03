@@ -202,18 +202,40 @@ export const WebApp: React.FC = () => {
           overflow: 'hidden',
           backgroundColor: '#070b14',
           backgroundImage: effectiveBgUrl
-            ? `url("${effectiveBgUrl.replace(/"/g, '%22')}")`
+            ? 'none'
             : 'radial-gradient(circle at 20% 20%, rgba(56,189,248,0.09), transparent 45%), radial-gradient(circle at 80% 80%, rgba(245,196,81,0.08), transparent 45%), linear-gradient(rgba(148,163,184,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(148,163,184,0.06) 1px, transparent 1px)',
-          backgroundSize: effectiveBgUrl
-            ? session.roomMeta.backgroundFit === 'cover'
-              ? 'cover'
-              : 'contain'
-            : 'auto, auto, 44px 44px, 44px 44px',
+          backgroundSize: effectiveBgUrl ? 'auto' : 'auto, auto, 44px 44px, 44px 44px',
           backgroundPosition: 'center',
           backgroundRepeat: effectiveBgUrl ? 'no-repeat' : 'repeat',
           cursor: 'crosshair',
         }}
       >
+        {/* Dedicated no-referrer <img> layer bypasses Referer 403 hotlink blocking on external image URLs */}
+        {effectiveBgUrl && (
+          <img
+            key={effectiveBgUrl}
+            src={effectiveBgUrl}
+            alt="room-background"
+            referrerPolicy="no-referrer"
+            draggable={false}
+            onError={() => {
+              if (session.roomMeta.backgroundUrl) {
+                session.notify('底图链接加载失败（可能被目标网站防盗链或非 HTTPS 拦截），建议换直链或直接上传原图');
+              }
+            }}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: session.roomMeta.backgroundFit === 'cover' ? 'cover' : 'contain',
+              objectPosition: 'center',
+              pointerEvents: 'none',
+              userSelect: 'none',
+              zIndex: 0,
+            }}
+          />
+        )}
         {/* Top floating HUD bar */}
         <div
           style={{
