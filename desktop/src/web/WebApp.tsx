@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -28,6 +28,7 @@ import { ChatPanel } from '../components/ChatPanel';
 import { PingManager } from '../components/PingManager';
 import { SettingsPanel } from '../components/SettingsPanel';
 import { ShareGuidePanel } from '../components/ShareGuidePanel';
+import { buildImageCandidateUrls } from '../utils/imageFallback';
 
 type SidebarTab = 'room' | 'chat' | 'pings' | 'guide' | 'settings';
 
@@ -36,6 +37,8 @@ export const WebApp: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tab, setTab] = useState<SidebarTab>('room');
   const [hideBgLocally, setHideBgLocally] = useState(false);
+  const [bgCandidateIdx, setBgCandidateIdx] = useState(0);
+  const [bgExhausted, setBgExhausted] = useState(false);
 
   // Quick popovers on the stage for host
   const [titlePopoverOpen, setTitlePopoverOpen] = useState(false);
@@ -72,6 +75,11 @@ export const WebApp: React.FC = () => {
 
   const canEditRoomMeta = !session.roomState || session.isHost;
   const effectiveBgUrl = hideBgLocally ? null : session.sharedBackgroundUrl;
+  const bgCandidates = useMemo(
+    () => (effectiveBgUrl ? buildImageCandidateUrls(effectiveBgUrl) : []),
+    [effectiveBgUrl],
+  );
+  const activeBgSrc = !bgExhausted ? bgCandidates[bgCandidateIdx] || null : null;
 
   // Sync browser tab title & quick popover drafts with roomMeta
   useEffect(() => {
@@ -82,10 +90,34 @@ export const WebApp: React.FC = () => {
     setBgUrlDraft(session.roomMeta.backgroundUrl || '');
   }, [session.roomMeta]);
 
-  // Reset local hide toggle when host updates/clears background
+  // Reset local hide toggle & proxy candidate index whenever background changes
   useEffect(() => {
     setHideBgLocally(false);
+    setBgCandidateIdx(0);
+    setBgExhausted(false);
   }, [session.sharedBackgroundUrl]);
+
+  // Global Ctrl+V clipboard image paste for host (or local preview)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (!canEditRoomMeta) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void session.uploadRoomBackground(file);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [canEditRoomMeta, session]);
 
   // Auto-join from GitHub Pages invite link (?mode=p2p&room=XXXXXX&pwd=...)
   useEffect(() => {
@@ -201,26 +233,32 @@ export const WebApp: React.FC = () => {
           position: 'relative',
           overflow: 'hidden',
           backgroundColor: '#070b14',
-          backgroundImage: effectiveBgUrl
+          backgroundImage: activeBgSrc
             ? 'none'
             : 'radial-gradient(circle at 20% 20%, rgba(56,189,248,0.09), transparent 45%), radial-gradient(circle at 80% 80%, rgba(245,196,81,0.08), transparent 45%), linear-gradient(rgba(148,163,184,0.06) 1px, transparent 1px), linear-gradient(90deg, rgba(148,163,184,0.06) 1px, transparent 1px)',
-          backgroundSize: effectiveBgUrl ? 'auto' : 'auto, auto, 44px 44px, 44px 44px',
+          backgroundSize: activeBgSrc ? 'auto' : 'auto, auto, 44px 44px, 44px 44px',
           backgroundPosition: 'center',
-          backgroundRepeat: effectiveBgUrl ? 'no-repeat' : 'repeat',
+          backgroundRepeat: activeBgSrc ? 'no-repeat' : 'repeat',
           cursor: 'crosshair',
         }}
       >
-        {/* Dedicated no-referrer <img> layer bypasses Referer 403 hotlink blocking on external image URLs */}
-        {effectiveBgUrl && (
+        {/* Multi-layer self-healing <img>: Direct -> wsrv.nl -> images.weserv.nl -> Host WSS relay */}
+        {activeBgSrc && (
           <img
-            key={effectiveBgUrl}
-            src={effectiveBgUrl}
+            key={activeBgSrc}
+            src={activeBgSrc}
             alt="room-background"
             referrerPolicy="no-referrer"
             draggable={false}
             onError={() => {
-              if (session.roomMeta.backgroundUrl) {
-                session.notify('底图链接加载失败（可能被目标网站防盗链或非 HTTPS 拦截），建议换直链或直接上传原图');
+              if (bgCandidateIdx + 1 < bgCandidates.length) {
+                // Silently advance to next CDN proxy candidate (wsrv.nl / images.weserv.nl)
+                setBgCandidateIdx((idx) => idx + 1);
+                return;
+              }
+              setBgExhausted(true);
+              if (effectiveBgUrl && !effectiveBgUrl.startsWith('data:')) {
+                void session.requestBackgroundRelayFallback(effectiveBgUrl);
               }
             }}
             style={{
@@ -526,6 +564,9 @@ export const WebApp: React.FC = () => {
                   >
                     铺满画布
                   </button>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                  提示：支持在页面任意处直接 <b>Ctrl + V</b> 粘贴截图/复制的图片；外链自动通过代理防盗链加载。
                 </div>
               </div>
             )}

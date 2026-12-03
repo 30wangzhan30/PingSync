@@ -19,6 +19,7 @@ import { createDefaultSettings, loadAppSettings, saveAppSettings } from '../util
 import { AssetSyncProgress, RoomClient, TransportStatus } from '../utils/transport';
 import { soundEngine } from '../utils/soundEngine';
 import { readFileAsDataUrl, sha256Hex } from '../utils/hash';
+import { fetchExternalImageAsDataUrl, getUrlRelayAssetHash } from '../utils/imageFallback';
 
 export interface UsePingSyncSessionOptions {
   onIncomingPing?: (ping: PingEventPayload, iconDataUrl?: string) => void;
@@ -54,6 +55,8 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
   const assetCacheRef = useRef<Map<string, AssetPayload>>(new Map());
   const requestedAssetsRef = useRef<Set<string>>(new Set());
   const pendingSoundPlayRef = useRef<Map<string, number>>(new Map());
+  const pendingUrlRelayHashRef = useRef<string | null>(null);
+  const urlRelayTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientRef = useRef<RoomClient | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -240,7 +243,18 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
         assetCacheRef.current.set(asset.hash, asset);
         requestedAssetsRef.current.delete(asset.hash);
 
-        if (asset.kind === 'background' && roomMetaRef.current.backgroundHash === asset.hash) {
+        if (
+          asset.kind === 'background' &&
+          (roomMetaRef.current.backgroundHash === asset.hash ||
+            pendingUrlRelayHashRef.current === asset.hash)
+        ) {
+          if (pendingUrlRelayHashRef.current === asset.hash) {
+            pendingUrlRelayHashRef.current = null;
+            if (urlRelayTimeoutRef.current) {
+              clearTimeout(urlRelayTimeoutRef.current);
+              urlRelayTimeoutRef.current = null;
+            }
+          }
           setSharedBackgroundUrl(asset.dataUrl);
           setBgSyncProgress(null);
           notify('已同步房主共享底图');
@@ -391,9 +405,62 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
         ...(fit ? { backgroundFit: fit } : {}),
       });
       notify('已设置在线底图并同步给全员');
+
+      // Background best-effort host-side capture so teammates who cannot reach origin/CDN
+      // can still pull the image via WSS room relay automatically
+      const rs = roomStateRef.current;
+      const client = clientRef.current;
+      if (rs && rs.hostId === rs.selfId && client && client.getStatus() === 'connected') {
+        void (async () => {
+          const relayHash = await getUrlRelayAssetHash(trimmed);
+          if (assetCacheRef.current.has(relayHash)) return;
+          const fetched = await fetchExternalImageAsDataUrl(trimmed, MAX_BACKGROUND_BYTES);
+          if (!fetched) return;
+          const asset: AssetPayload = {
+            hash: relayHash,
+            kind: 'background',
+            mimeType: fetched.mimeType,
+            dataUrl: fetched.dataUrl,
+          };
+          assetCacheRef.current.set(relayHash, asset);
+          if (clientRef.current?.getStatus() === 'connected') {
+            clientRef.current.send({ type: 'asset:upload', asset });
+          }
+        })();
+      }
       return true;
     },
     [notify, updateRoomMeta],
+  );
+
+  const requestBackgroundRelayFallback = useCallback(
+    async (rawUrl: string) => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed || trimmed.startsWith('data:')) return;
+      const relayHash = await getUrlRelayAssetHash(trimmed);
+      const cached = assetCacheRef.current.get(relayHash);
+      if (cached) {
+        setSharedBackgroundUrl(cached.dataUrl);
+        return;
+      }
+
+      const client = clientRef.current;
+      if (roomStateRef.current && client && client.getStatus() === 'connected') {
+        pendingUrlRelayHashRef.current = relayHash;
+        requestedAssetsRef.current.delete(relayHash);
+        requestAssetIfMissing(relayHash);
+        if (urlRelayTimeoutRef.current) clearTimeout(urlRelayTimeoutRef.current);
+        urlRelayTimeoutRef.current = setTimeout(() => {
+          if (pendingUrlRelayHashRef.current === relayHash) {
+            pendingUrlRelayHashRef.current = null;
+            notify('该底图外链无法访问，建议房主直接复制图片后按 Ctrl+V 粘贴或上传原图');
+          }
+        }, 5500);
+      } else {
+        notify('该底图外链无法加载，建议复制图片后按 Ctrl+V 粘贴或上传本地原图');
+      }
+    },
+    [notify, requestAssetIfMissing],
   );
 
   const clearRoomBackground = useCallback(() => {
@@ -518,6 +585,7 @@ export function usePingSyncSession(options: UsePingSyncSessionOptions = {}) {
     updateRoomMeta,
     uploadRoomBackground,
     setRoomBackgroundByUrl,
+    requestBackgroundRelayFallback,
     clearRoomBackground,
     sendPing,
     sendChat,
